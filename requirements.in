@@ -1,0 +1,6 @@
+# アプリが動くのに要るもの。requirements.txt は次で作る（ハッシュ付き）:
+#   pip-compile --generate-hashes --output-file=requirements.txt requirements.in
+PyQt6
+openpyxl
+SudachiPy
+SudachiDict-core

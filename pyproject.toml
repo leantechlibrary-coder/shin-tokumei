@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shin-tokumei"
+version = "0.1.0"
+description = "事件の書面を匿名化するツール（PCの中だけで動く）"
+license = "AGPL-3.0-or-later"
+requires-python = ">=3.12"
+dependencies = [
+    "PyQt6",
+    "openpyxl",
+    "SudachiPy",
+    "SudachiDict-core",
+]
+
+[project.scripts]
+shin-tokumei = "shin_tokumei.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

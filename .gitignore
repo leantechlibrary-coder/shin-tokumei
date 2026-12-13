@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+# 置換表や書き出したxlsxをうっかり入れない
+*.tokumei
+*.tokumei.bak
+*.xlsx
+匿名化済み/
+# OCRのモデル（大きいので入れない）
+models/onnx/
