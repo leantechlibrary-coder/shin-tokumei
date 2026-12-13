@@ -8,8 +8,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import re
+
 from . import symbols as sym
 from .namesplit import NameSplitter, default_splitter
+from .table import LABELS
+
+# 置換表が振る記号の形（氏A名B・氏A・名B・会社A など）
+_GENERATED = re.compile(
+    r"^(?:氏[A-Z]+(?:名[A-Z]+)?|名[A-Z]+|(?:"
+    + "|".join(re.escape(lab) for lab in sorted({v for v in LABELS.values() if v}, key=len, reverse=True))
+    + r")[A-Z]+)$"
+)
+
+_FULLWIDTH = str.maketrans({chr(0xFF21 + i): chr(0x41 + i) for i in range(26)})
+
+
+def looks_generated(symbol: str) -> bool:
+    """置き換え後の文字が、置換表の振る記号と同じ形か（全角の英字も同じとみる）。"""
+    return bool(_GENERATED.match(sym.strip_brackets(symbol).translate(_FULLWIDTH)))
 
 
 class PhraseError(ValueError):
@@ -80,6 +97,9 @@ def check_phrases(phrases: list[FixedPhrase], splitter: NameSplitter | None = No
         if p.phrase in seen:
             problems.append(f"「{p.phrase}」が2回登録されています。")
         seen.add(p.phrase)
+    for p in phrases:
+        if looks_generated(p.symbol):
+            problems.append(f"【{p.symbol}】は置換表の記号（【会社A】【氏A名B】など）と同じ形です。別の文字にしてください。")
     for p in phrases:
         leaks = real_name_leaks(p.symbol, phrases, splitter=splitter)
         if leaks:

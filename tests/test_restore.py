@@ -197,3 +197,55 @@ def test_restored_text_keeps_everything_else(table):
 def test_empty_table_and_empty_text():
     assert restore(ReplacementTable("空"), "【氏名A】とA").text == "【氏名A】とA"
     assert restore(ReplacementTable("空"), "").text == ""
+
+
+# ---- PR #4 のレビューを受けて ----------------------------------------
+
+
+def test_space_before_bare_symbol_is_kept(table):
+    r = restore(table, "原告 会社A は、被告　氏A名A　に対し")
+    assert r.text == "原告 株式会社さくら商事 は、被告　山田太郎　に対し"
+    # 括弧の内側の空白は記号と一緒に消える
+    assert restore(table, "［ 会社A ］と【会社A 】").text == "株式会社さくら商事と株式会社さくら商事"
+
+
+def test_kind_word_followed_by_kanji_is_not_restored(table):
+    r = restore(table, "A社長とA様式とA氏名とA社製")
+    assert r.text == "A社長とA様式とA氏名とA社製"
+    assert marks(r) == ["A", "A", "A", "A"]
+    assert restore(table, "A社に、A様へ、A氏は").text == "株式会社さくら商事に、山田様へ、山田氏は"
+
+
+def test_person_symbol_followed_by_digit_is_not_cut(table):
+    r = restore(table, "氏A名B1と氏A名B")
+    assert r.text == "氏A名B1と山田花子"
+
+
+def test_bare_fixed_phrase_with_spaces_is_marked(table):
+    r = restore(table, "代理人 スズキが対応")
+    assert r.text == "代理人 スズキが対応"
+    assert marks(r) == ["代理人 スズキ"]
+    assert restore(table, "【代理人 スズキ】").text == "鈴木一郎"
+
+
+def test_symbol_shared_by_two_kinds_is_not_restored():
+    """前に保存された表などで、同じ記号が別の種類の語にあるときは、どちらにも戻さない。"""
+    from shin_tokumei.core.restore import CONFLICT_NOTE
+    from shin_tokumei.core.table import Entry
+
+    t = ReplacementTable("架空")
+    t.add_entry("株式会社さくら商事", "会社")  # 会社A
+    t.add_person("山田太郎", parts=("山田", "太郎"))
+    t.entries.append(Entry("会社A", "やまだ法律事務所", "いつもの語句"))
+    t.entries.append(Entry("氏A", "やまだ", "その他"))
+    r = restore(t, "【会社A】と会社Aと［会社A］とA社とAさんと【氏A名A】")
+    assert r.text == "【会社A】と会社Aと［会社A］とA社とAさんと山田太郎"
+    assert [p.note for p in r.pieces if p.kind == UNKNOWN] == [CONFLICT_NOTE] * 3
+    assert [p.note for p in r.pieces if p.kind == MARK] == [CONFLICT_NOTE] * 2
+
+
+def test_same_kind_variants_still_restore_to_first(table):
+    table.add_entry("さくら商事", "会社")
+    e = table.entries[-1]
+    table.update_entry(table.entries.index(e), symbol="会社A")
+    assert restore(table, "【会社A】").text == "株式会社さくら商事"

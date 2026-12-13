@@ -6,7 +6,8 @@ import pytest
 
 pytest.importorskip("PyQt6.QtWidgets")
 
-from PyQt6.QtGui import QGuiApplication  # noqa: E402
+from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtGui import QClipboard, QGuiApplication  # noqa: E402
 
 from shin_tokumei.context import AppContext  # noqa: E402
 from shin_tokumei.core.restore import CHANGED, MARK  # noqa: E402
@@ -14,6 +15,8 @@ from shin_tokumei.core.settings import SettingsStore  # noqa: E402
 from shin_tokumei.core.table import ReplacementTable  # noqa: E402
 from shin_tokumei.ui import clipboard_guard as cg  # noqa: E402
 from shin_tokumei.ui import main_window as mw  # noqa: E402
+from shin_tokumei.ui import messages  # noqa: E402
+from shin_tokumei.ui import restore_window as rw  # noqa: E402
 from shin_tokumei.ui.restore_window import RestoreWindow  # noqa: E402
 
 
@@ -36,6 +39,7 @@ def table():
 def win(qtbot, ctx, table):
     w = RestoreWindow(ctx, table)
     qtbot.addWidget(w)
+    cg.guard().clear_now()  # 前のテストの見張りを残さない
     return w
 
 
@@ -113,7 +117,7 @@ def test_guard_survives_closing_the_window(qtbot, win, ctx):
 def test_clear_now_when_app_quits(win):
     win.input.setPlainText("【会社A】")
     win.copy()
-    cg.guard().clear_if_ours()  # aboutToQuit で呼ばれるもの
+    assert cg.guard().clear_now()  # aboutToQuit で呼ばれるもの
     assert QGuiApplication.clipboard().text() == ""
 
 
@@ -142,3 +146,86 @@ def test_main_window_opens_restore(qtbot, ctx, monkeypatch):
     w.start_feature(mw.FEATURE_RESTORE)
     assert len(w.windows) == 1 and isinstance(w.windows[0], RestoreWindow)
     w.windows[0].close()
+
+
+# ---- PR #4 のレビューを受けて ----------------------------------------
+
+
+@pytest.fixture
+def warned(monkeypatch):
+    log = []
+    monkeypatch.setattr(messages, "warn", lambda p, t, x: log.append(x))
+    return log
+
+
+def _flags(mime):
+    return bytes(mime.data(cg._WIN_NO_HISTORY)), bytes(mime.data(cg._WIN_NO_CLOUD))
+
+
+def test_ctrl_c_in_result_goes_through_the_guard(qtbot, win, ctx):
+    ctx.settings.clipboard_clear_seconds = 1
+    win.input.setPlainText("【氏A名A】の陳述")
+    win.run()
+    win.view.selectAll()
+    qtbot.keyClick(win.view, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+    cb = QGuiApplication.clipboard()
+    assert cb.text() == "山田太郎の陳述"
+    assert _flags(cb.mimeData()) == (b"\x00\x00\x00\x00", b"\x00\x00\x00\x00")
+    assert "1秒" in win.copy_note.text()
+    qtbot.waitUntil(lambda: cb.text() == "", timeout=3000)
+
+
+def test_menu_copy_of_part_goes_through_the_guard(qtbot, win, ctx):
+    ctx.settings.clipboard_clear_seconds = 1
+    win.input.setPlainText("【氏A名A】の陳述")
+    win.run()
+    cur = win.view.textCursor()
+    cur.setPosition(0)
+    cur.setPosition(4, cur.MoveMode.KeepAnchor)
+    win.view.setTextCursor(cur)
+    win.view.copy_selection()  # 右クリックの「コピー」
+    cb = QGuiApplication.clipboard()
+    assert cb.text() == "山田太郎"
+    assert _flags(cb.mimeData())[0] == b"\x00\x00\x00\x00"
+    qtbot.waitUntil(lambda: cb.text() == "", timeout=3000)
+
+
+def test_mime_from_selection_is_private(win):
+    """ドラッグなど、ほかの道で選んだ文が出ていくときも同じ印を付ける。"""
+    win.input.setPlainText("【会社A】")
+    win.run()
+    win.view.selectAll()
+    assert _flags(win.view.createMimeDataFromSelection())[0] == b"\x00\x00\x00\x00"
+
+
+def test_copy_failure_is_told(win, monkeypatch):
+    monkeypatch.setattr(QClipboard, "setMimeData", lambda self, *a, **k: None)
+    QGuiApplication.clipboard().setText("前の文")
+    win.input.setPlainText("【会社A】")
+    win.copy()
+    assert win.copy_note.text() == rw.COPY_FAILED
+    assert not cg.guard().pending
+
+
+def test_clear_failure_is_retried_and_told(qtbot, win, ctx, monkeypatch, warned):
+    monkeypatch.setattr(cg, "RETRY_MS", 50)
+    ctx.settings.clipboard_clear_seconds = 1
+    win.input.setPlainText("【会社A】")
+    win.copy()
+    monkeypatch.setattr(QClipboard, "clear", lambda self, *a, **k: None)  # ほかのアプリが使っていて消せない
+    qtbot.waitUntil(lambda: bool(warned), timeout=4000)
+    assert warned == [cg.CLEAR_FAILED]
+    assert cg.guard().pending  # 覚えたまま。閉じるときにもう一度試す
+    monkeypatch.undo()
+    assert cg.guard().clear_now()
+    assert QGuiApplication.clipboard().text() == ""
+
+
+def test_clear_now_failure_is_told(win, monkeypatch, warned):
+    win.input.setPlainText("【会社A】")
+    win.copy()
+    monkeypatch.setattr(QClipboard, "clear", lambda self, *a, **k: None)
+    assert not cg.guard().clear_now()
+    assert warned == [cg.CLEAR_FAILED]
+    monkeypatch.undo()
+    cg.guard().clear_now()

@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, Qt, QTimer
-from PyQt6.QtGui import QColor, QTextCharFormat, QTextCursor
+from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QKeySequence, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -32,10 +33,12 @@ NOTICE = ("AIが作った文章を左に貼り付けてください。右に実�
           "色の付いたところは目で確かめてから使ってください。")
 LEGEND = ("橙：形が崩れていた記号を戻したところ　"
           "黄：戻していないところ（普通の文字かもしれないため）　"
-          "赤：置換表にない記号")
+          "赤：戻せなかった記号（置換表にない、または同じ記号が別の語にもある）")
 COPY_NOTE = ("戻した文章をコピーしました。{sec}秒たったらクリップボードから消します"
              "（その前に別のものをコピーしたときは消しません）。"
              "Windowsのクリップボードの履歴やほかのPCとの同期を使っていると、そちらに残ることがあります。")
+
+COPY_FAILED = "コピーできませんでした（ほかのアプリがクリップボードを使っているのかもしれません）。もう一度押してください。"
 
 _COLORS = {  # 種類 → (背景, 文字)
     CHANGED: ("#ffe0b2", "#7a3e00"),
@@ -45,7 +48,42 @@ _COLORS = {  # 種類 → (背景, 文字)
 
 
 class ResultView(QTextBrowser):
-    """色の付いたところにマウスを重ねると、元の形と説明を出す。"""
+    """戻した文章を出す欄。
+
+    色の付いたところにマウスを重ねると、元の形と説明を出す。ここから選んでコピーしたとき
+    （Ctrl+C・右クリック）も、ボタンと同じく履歴に載せない印を付け、時間が来たら消す。
+    """
+
+    copied = pyqtSignal(bool)  # 選んだところをコピーした（置けたか）
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.clear_seconds = lambda: 120  # 窓が設定の秒数を読む関数に差し替える
+
+    def createMimeDataFromSelection(self):
+        text = self.textCursor().selection().toPlainText()
+        clipboard_guard.guard().watch(text, self.clear_seconds())
+        return clipboard_guard.private_mime(text)
+
+    def copy_selection(self) -> None:
+        text = self.textCursor().selection().toPlainText()
+        if not text:
+            return
+        self.copy()  # createMimeDataFromSelection を通る
+        self.copied.emit(QApplication.clipboard().text() == text)
+
+    def keyPressEvent(self, e):
+        if e.matches(QKeySequence.StandardKey.Copy):
+            self.copy_selection()
+            return
+        super().keyPressEvent(e)
+
+    def contextMenuEvent(self, e):
+        menu = QMenu(self)
+        act = menu.addAction("コピー", self.copy_selection)
+        act.setEnabled(self.textCursor().hasSelection())
+        menu.addAction("すべて選択", self.selectAll)
+        menu.exec(e.globalPos())
 
     def event(self, e):
         if e.type() == QEvent.Type.ToolTip:
@@ -120,6 +158,8 @@ class RestoreWindow(QWidget):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.addWidget(QLabel("実名に戻した文章"))
         self.view = ResultView()
+        self.view.clear_seconds = lambda: self.ctx.settings.clipboard_clear_seconds
+        self.view.copied.connect(self._after_copy)
         rl.addWidget(self.view, 1)
         legend = QLabel(LEGEND)
         legend.setWordWrap(True)
@@ -169,10 +209,15 @@ class RestoreWindow(QWidget):
             self.run()
         if not self.result.text:
             return
-        sec = self.ctx.settings.clipboard_clear_seconds
-        clipboard_guard.guard().copy(self.result.text, sec)
-        applog.stage("restore_copied")
-        self.copy_note.setText(COPY_NOTE.format(sec=sec))
+        ok = clipboard_guard.guard().copy(self.result.text, self.ctx.settings.clipboard_clear_seconds)
+        self._after_copy(ok)
+
+    def _after_copy(self, ok: bool) -> None:
+        if ok:
+            applog.stage("restore_copied")
+            self.copy_note.setText(COPY_NOTE.format(sec=self.ctx.settings.clipboard_clear_seconds))
+        else:
+            self.copy_note.setText(COPY_FAILED)
 
 
 def _summary(r: RestoreResult) -> str:
@@ -184,7 +229,7 @@ def _summary(r: RestoreResult) -> str:
     if r.count(MARK):
         parts.append(f"戻していないもの {r.count(MARK)}（黄）")
     if r.count(UNKNOWN):
-        parts.append(f"置換表にない記号 {r.count(UNKNOWN)}（赤）")
+        parts.append(f"戻せなかった記号 {r.count(UNKNOWN)}（赤）")
     text = "、".join(parts) + "。"
     if r.count(CHANGED) or r.count(MARK) or r.count(UNKNOWN):
         text += "色の付いたところにマウスを重ねると、元の形が出ます。"

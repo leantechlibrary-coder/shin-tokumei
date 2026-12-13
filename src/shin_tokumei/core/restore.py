@@ -28,6 +28,8 @@ CHANGED = "changed"
 MARK = "mark"
 UNKNOWN = "unknown"
 
+CONFLICT_NOTE = "置換表で同じ記号が別の種類の語にも使われているため、戻していません"
+
 # 全角の英字を半角に（文字数は変わらないので位置はそのまま使える）
 _FULLWIDTH = str.maketrans({chr(0xFF21 + i): chr(0x41 + i) for i in range(26)})
 
@@ -41,7 +43,8 @@ _BRACKETED = re.compile(
 )
 # 種類の語が消えた形（Aさん・A氏・A様、A社）
 _HONORIFICS = {"さん": "person", "氏": "person", "様": "person", "社": "company"}
-_DROPPED = re.compile(r"(?<![A-Za-z0-9])([A-Z]{1,3})(さん|氏|様|社)")
+# 後ろに漢字が続くとき（A社長、A様式、A氏名）は別の語なので見ない
+_DROPPED = re.compile(r"(?<![A-Za-z0-9])([A-Z]{1,3})(さん|氏|様|社)(?![\u3400-\u9fff\uf900-\ufaff々])")
 # 英字だけ
 _LETTERS_ONLY = re.compile(r"(?<![A-Za-z0-9])([A-Z]{1,3})(?![A-Za-z0-9])")
 # 記号の連番（末尾の英大文字）
@@ -84,6 +87,11 @@ class Restorer:
         # 連番の英字 → その英字を使う記号（英字だけの印の説明に使う）
         self.by_letters: dict[str, list[str]] = {}
         fixed: set[str] = set()
+        kinds: dict[str, set[str]] = {}
+        for e in table.entries:
+            kinds.setdefault(_squash(e.symbol), set()).add(e.kind)
+        # 別の種類の語に同じ記号が使われているもの。どちらに戻すか決められないので戻さない。
+        self.conflicts = {k for k, v in kinds.items() if len(v) > 1}
         labels: set[str] = {lab for lab in LABELS.values() if lab and lab not in ("氏", "名")}
         for e in table.entries:
             key = _squash(e.symbol)
@@ -102,18 +110,24 @@ class Restorer:
         shape = r"氏[A-Z]+(?:名[A-Z]+)?|名[A-Z]+"
         if labels:
             shape += "|(?:" + "|".join(re.escape(lab) for lab in sorted(labels, key=len, reverse=True)) + ")[A-Z]+"
+        # 括弧の内側の空白だけを記号に含める（「原告 会社A は」の空白は残す）。
+        # 氏A名B1 のような形を 氏A と読まないよう、後ろに「名＋英字」が続くときも見ない。
         self._token = re.compile(
-            "([" + re.escape(_OPENS) + "])?" + _SP + rf"(?<![A-Za-z0-9])({shape})(?![A-Za-z0-9])"
+            "(?:([" + re.escape(_OPENS) + "])" + _SP + ")?" + rf"(?<![A-Za-z0-9])({shape})(?![A-Za-z0-9]|名[A-Z])"
             + "(?:" + _SP + "([" + re.escape(_CLOSES) + "]))?"
         )
         self._shape = re.compile(shape)
+        # いつもの語句は、字の間に空白が入った形（代理人 スズキ）も見る
         self._fixed = (
-            re.compile("|".join(re.escape(f) for f in sorted(fixed, key=len, reverse=True))) if fixed else None
+            re.compile("|".join(_SP.join(re.escape(c) for c in f) for f in sorted(fixed, key=len, reverse=True)))
+            if fixed else None
         )
 
     # ---- 1か所ずつ ---------------------------------------------------
 
     def _real(self, key: str) -> str | None:
+        if key in self.conflicts:
+            return None
         symbol = self.by_symbol.get(key)
         return self.table.canonical_real(symbol) if symbol is not None else None
 
@@ -131,6 +145,8 @@ class Restorer:
                 if raw == wrap_sym(self.by_symbol[key]):
                     return m.end(), Piece(real, EXACT, raw)
                 return m.end(), Piece(real, CHANGED, raw, "形が崩れていた記号")
+            if key in self.conflicts:
+                return m.end(), Piece(raw, UNKNOWN, raw, CONFLICT_NOTE)
             if self._looks_like_symbol(key):
                 return m.end(), Piece(raw, UNKNOWN, raw, "置換表にない記号")
         m = self._token.match(norm, pos)
@@ -139,7 +155,7 @@ class Restorer:
             key = m.group(2)
             real = self._real(key)
             if real is None:
-                return m.end(), Piece(raw, UNKNOWN, raw, "置換表にない記号")
+                return m.end(), Piece(raw, UNKNOWN, raw, CONFLICT_NOTE if key in self.conflicts else "置換表にない記号")
             note = "形が崩れていた記号" if (m.group(1) or m.group(3)) else "【】が外れた記号"
             return m.end(), Piece(real, CHANGED, raw, note)
         m = _DROPPED.match(norm, pos)
@@ -149,8 +165,10 @@ class Restorer:
             m = self._fixed.match(norm, pos)
             if m:
                 raw = text[m.start():m.end()]
-                real = self._real(m.group(0))
-                return m.end(), Piece(raw, MARK, raw, f"【{self.by_symbol[m.group(0)]}】かもしれません（{real}）")
+                key = _squash(m.group(0))
+                real = self._real(key)
+                note = f"【{self.by_symbol[key]}】かもしれません（{real}）" if real is not None else CONFLICT_NOTE
+                return m.end(), Piece(raw, MARK, raw, note)
         m = _LETTERS_ONLY.match(norm, pos)
         if m and m.group(1) in self.by_letters:
             raw = text[m.start():m.end()]
@@ -164,15 +182,18 @@ class Restorer:
             keys = [f"{LABELS['会社']}{letters}"]
         else:
             keys = [f"{LABELS['氏名']}{letters}", f"氏{letters}"]
-        found = [k for k in keys if self._real(k) is not None]
-        if len(found) == 1:
+        found = [k for k in keys if k in self.by_symbol]
+        if len(found) == 1 and found[0] not in self.conflicts:
             real = self._real(found[0])
-            # 「Aさん」→「山田太郎さん」。敬称は残し、「社」は落とす（A社 → 株式会社〇〇）
+            # 「Aさん」→「山田さん」。敬称は残し、「社」は落とす（A社 → 株式会社〇〇）
             tail = "" if word == "社" else text[m.start(2):m.end(2)]
             return m.end(), Piece(real + tail, CHANGED, text[m.start():m.end()], f"{wrap_sym(self.by_symbol[found[0]])}として戻しました")
-        if len(found) > 1:
-            names = "、".join(f"{wrap_sym(self.by_symbol[k])}（{self._real(k)}）" for k in found)
-            return m.end(1), Piece(raw_letters, MARK, raw_letters, f"どれか決められません：{names}")
+        if found:
+            if any(k in self.conflicts for k in found):
+                note = CONFLICT_NOTE
+            else:
+                note = "どれか決められません：" + "、".join(f"{wrap_sym(self.by_symbol[k])}（{self._real(k)}）" for k in found)
+            return m.end(1), Piece(raw_letters, MARK, raw_letters, note)
         if letters in self.by_letters:
             return m.end(1), Piece(raw_letters, MARK, raw_letters, self._letter_note(letters))
         return None
