@@ -139,7 +139,7 @@ def test_fast_session_adopts_everything(tmp_path, splitter):
 
 def _export_all(tmp_path, splitter, ocr=None, **pdfkw):
     src = make_pdf(tmp_path / "山田太郎_訴状.pdf", [LINES, ["2ページ目の山田太郎の電話 03-1234-5678"]],
-                   metadata={"author": "山田太郎", "title": "山田太郎の訴状"}, **pdfkw)
+                   metadata={"author": "山田太郎", "title": "山田太郎の訴状"}, extras="山田太郎", **pdfkw)
     before = sha(src)
     t = new_table(splitter, "山田 太郎")
     s = AnonSession(t, splitter, fast=True)
@@ -166,13 +166,20 @@ def test_export_leaves_no_real_names(tmp_path, splitter):
     meta = {k: v for k, v in out.metadata.items() if k not in ("format", "encryption")}
     assert not any(meta.values())
     assert out.get_toc() == []
+    assert out.embfile_count() == 0  # 添付ファイルも残さない
     for pg in out:
-        assert list(pg.annots()) == []
+        assert list(pg.annots()) == [] and list(pg.widgets()) == []
         assert len(pg.get_images()) == 1  # ページは画像1枚に作り直す
         fonts = pg.get_fonts()
         assert all(f[3] != "Type3" for f in fonts)
     raw = res.output.read_bytes()
     assert "山田".encode("utf-16-be") not in raw and "山田".encode() not in raw
+    # 元の注釈・フォームの中の実名は、読み取って記号にしている
+    src_page = job.doc.pages[0]
+    assert "注釈：山田太郎" in src_page.text
+    assert sum(1 for _ in pdf_anon.hit_rects(src_page, 0, len(src_page.chars))) > 0
+    assert any(h.text == "山田太郎" and src_page.text[h.start - 3:h.start] == "注釈："
+               for h in job.hits[0])
 
 
 def test_export_box_covers_name_in_image(tmp_path, splitter):
@@ -261,3 +268,127 @@ def test_filename_name_not_in_table_blocks_export(tmp_path, splitter):
     s.accept("鈴木一郎", "氏名")
     res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
     assert res.output is not None and "鈴木" not in res.output.name
+
+
+# --- レビューで見つかった穴（実名が出てしまう3つと、直したほうがよい所） ---
+
+def _review_job(tmp_path, splitter, name, lines, table):
+    src = make_pdf(tmp_path / name, [lines])
+    s = AnonSession(table, splitter)
+    job = PdfJob(src)
+    s.load(job)
+    assert job.error is None
+    return s, job
+
+
+def _out_text(res):
+    return "".join(pg.get_text() for pg in pymupdf.open(str(res.output)))
+
+
+def test_real_name_inside_source_brackets_is_hidden(tmp_path, splitter):
+    """元の文書の【】の中の実名（記号ではないもの）も隠し、確かめ直しでも見つける。"""
+    t = new_table(splitter, "山田 太郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf",
+                         ["【申立人　山田太郎】の主張は次のとおりです。よろしくお願いします。"], t)
+    assert any(h.status == TABLE and key_of(h.text) == "山田太郎" for _, h in job.all_hits())
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    assert res.output is not None
+    text = _out_text(res)
+    assert "山田" not in text and "【氏A名A】" in text
+    # 確かめ直しでも、記号でない【】の中は見る
+    keys = pdf_anon._check_keys(t)
+    syms = pdf_anon.known_symbols(t)
+    assert pdf_anon.find_leftovers_in_text("【申立人 山田太郎】", keys, set(), syms)
+    assert not pdf_anon.find_leftovers_in_text("【氏A名A】は", keys, set(), syms)
+    line = OcrLine("【申立人山田太郎】", [(0, 0), (90, 0), (90, 10), (0, 10)], 0.99, None)
+    res2 = export(job, t, tmp_path / "out", FakeOcr([line]), s.rejected)
+    assert res2.output is None and any(lo.where == "画像" for lo in res2.leftovers)
+
+
+def test_undecided_candidate_does_not_unmask_table_surname(tmp_path, splitter):
+    """置換表に林一郎があり本文に「原告林花子」があるとき、候補を決めずに書き出しても「林」は隠れる。"""
+    t = new_table(splitter, "林 一郎")
+    s, job = _review_job(tmp_path, splitter, "b.pdf",
+                         ["原告林花子は、被告林一郎に対して、次のとおり請求する。よろしく。"], t)
+    assert any(h.status == CANDIDATE and h.text == "林花子" for _, h in job.all_hits())
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)  # 候補は決めていない
+    assert res.output is not None
+    text = _out_text(res)
+    assert "林" not in text and "一郎" not in text
+    assert "【氏A】花子" in text.replace("\n", "")
+    # 1文字の語も、前後の形があれば確かめ直しで数える
+    keys = pdf_anon._check_keys(t)
+    syms = pdf_anon.known_symbols(t)
+    assert [w for w, _, _ in pdf_anon.find_leftovers_in_text("原告林花子は", keys, set(), syms)] == ["林"]
+    assert not pdf_anon.find_leftovers_in_text("森林の中", keys, set(), syms)
+
+
+def test_name_in_brackets_in_filename_blocks_export(tmp_path, splitter):
+    """ファイル名の【】の中の名前も確かめる。"""
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, splitter, "【鈴木花子】陳述書.pdf",
+                         ["本文には名前が出てこない陳述書です。よろしくお願いします。"], t)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    assert res.output is None and any(lo.where == "ファイル名" and lo.word == "鈴木花子" for lo in res.leftovers)
+    s.accept("鈴木花子", "氏名")
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    assert res.output is not None and "鈴木" not in res.output.name
+    assert res.output.name == "【氏名A】陳述書.pdf"  # 名前の【】は元のまま、中身だけ記号に
+    # 置換表の記号の【】だけは確かめない
+    assert pdf_anon.filename_leftovers("【事件番号A】_準備書面", t) == []
+
+
+def test_unreadable_ocr_lines_and_empty_scans_are_flagged(tmp_path):
+    doc = pymupdf.open()
+    doc.new_page().draw_rect(pymupdf.Rect(100, 100, 300, 140), fill=(0, 0, 0))
+    doc.new_page()
+    doc.save(str(tmp_path / "s.pdf"))
+    sign = OcrLine("", [(0, 0), (90, 0), (90, 30), (0, 30)], 0.0, None)
+    good = OcrLine("本文", [(0, 50), (90, 50), (90, 80), (0, 80)], 0.99, None)
+    r = read_pdf(tmp_path / "s.pdf", FakeOcr([good, sign]))
+    assert any("読めない・読みにくい行が1行" in x for x in r.pages[0].reasons)
+    r = read_pdf(tmp_path / "s.pdf", FakeOcr([]))
+    assert all(any("OCRで文字を読めませんでした" in x for x in p.reasons) for p in r.pages)
+    assert r.review_pages == [0, 1]
+
+
+def test_garbled_text_layer_is_read_by_ocr(tmp_path):
+    from shin_tokumei.core.pdf_text import needs_ocr
+
+    garbled = "ÃÆÌÕØÙÞßàáâãäåæçèéêëìíîïðñòóôõö"
+    assert needs_ocr(garbled)
+    assert not needs_ocr("原告は、被告に対し、金100万円を支払え。×印の欄も読む。")
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), garbled, fontsize=11)
+    doc.save(str(tmp_path / "g.pdf"))
+    line = OcrLine("原告山田", [(0, 0), (90, 0), (90, 30), (0, 30)], 0.99, None)
+    page = read_pdf(tmp_path / "g.pdf", FakeOcr([line])).pages[0]
+    assert page.source == "ocr" and "原告山田" in page.text and "Ã" not in page.text
+    assert any("文字化け" in x for x in page.reasons)
+
+
+def test_dictionary_failure_is_reported(tmp_path, splitter, monkeypatch):
+    from shin_tokumei.core import namesplit
+    from shin_tokumei.core.detect import DictionaryError, names_in_filename
+
+    monkeypatch.setattr(namesplit, "_tokenizer", lambda: None)
+    with pytest.raises(DictionaryError):
+        names_in_filename("山田太郎_訴状")
+    src = make_pdf(tmp_path / "a.pdf", [LINES])
+    job = PdfJob(src)
+    AnonSession(ReplacementTable("事件", []), splitter).load(job)
+    assert job.doc is None and "辞書" in job.error
+
+
+def test_export_refuses_undecided_fuzzy(tmp_path, splitter):
+    """1文字違いを決めていなければ、画面を通さずに呼んでも書き出さない。"""
+    t = new_table(splitter, "山田 太郎")
+    s, job = _review_job(tmp_path, splitter, "f.pdf", LINES, t)
+    assert job.count(FUZZY)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    assert res.output is None and any(lo.where == "1文字違い" and lo.word == "山田太朗" for lo in res.leftovers)
+    assert not (tmp_path / "out").exists()
+    s.fuzzy_same("山田太朗", "山田 太郎")
+    for g in s.candidate_groups(job):
+        s.reject(g[0])
+    assert export(job, t, tmp_path / "out", FakeOcr(), s.rejected).output is not None

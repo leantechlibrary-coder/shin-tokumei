@@ -46,3 +46,12 @@ def test_telemetry_env(enforced):
 
     assert os.environ["ORT_DISABLE_TELEMETRY"] == "1"
     assert "HTTPS_PROXY" not in os.environ and "https_proxy" not in os.environ
+
+
+def test_only_real_loopback_counts_as_local():
+    from shin_tokumei.core.offline import _is_external
+
+    for host in ("127.0.0.1", "::1", "localhost", "LOCALHOST.", "0.0.0.0", "127.1.2.3"):
+        assert not _is_external((host, 80)), host
+    for host in ("localhost.example.com", "127.example.com", "8.8.8.8", "example.jp", "::1.example"):
+        assert _is_external((host, 80)), host

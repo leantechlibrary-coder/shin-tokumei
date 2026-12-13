@@ -392,6 +392,10 @@ def char_boxes_from_cols(text: str, cols: list[int], n_cols: float, poly, vertic
 def _session(path: Path, threads: int | None):
     import onnxruntime as ort
 
+    # Windowsでは環境変数では利用状況の記録（ETW）が止まらないので、onnxruntime の関数でも止める
+    off = getattr(ort, "disable_telemetry_events", None)
+    if off is not None:
+        off()
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
     if threads:

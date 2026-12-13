@@ -127,13 +127,34 @@ def _boundary_ok(nt: NormText, i: int, j: int) -> bool:
     return True
 
 
-def _within_symbol(compact: str, i: int, j: int) -> bool:
-    """【…】の中（すでに記号になっている部分）か。"""
+MASK_SYMBOL = "マスク"
+
+
+def known_symbols(table: ReplacementTable) -> set[str]:
+    """記号として扱う【】の中身（比べる形）。置換表の記号と、手でマスクの記号だけ。"""
+    out = {key_of(MASK_SYMBOL)}
+    for e in table.entries:
+        k = key_of(e.symbol)
+        if k:
+            out.add(k)
+    return out
+
+
+def _within_symbol(compact: str, i: int, j: int, symbols: set[str]) -> bool:
+    """[i, j) が、置換表の記号【…】の中か。
+
+    元の文書に「【申立人 山田太郎】」のような【】があっても、中身が置換表の記号でなければ記号とはみない
+    （実名を見落とさないため）。
+    """
     open_ = compact.rfind("【", 0, i + 1)
     if open_ < 0:
         return False
-    close = compact.find("】", open_)
-    return close >= j - 1 and close - open_ <= 20
+    close = compact.find("】", open_ + 1)
+    if close < j - 1 or close < 0:
+        return False
+    if compact.find("【", open_ + 1, close) >= 0:
+        return False
+    return compact[open_ + 1:close] in symbols
 
 
 # --- 1文字違い ---
@@ -241,21 +262,31 @@ _NAME_STOP = {
 }
 
 
-def _sudachi():
-    try:
-        from .namesplit import _tokenizer
+class DictionaryError(Exception):
+    """人名の辞書を読めないとき。推定を黙って止めないよう、画面に出して止める。"""
 
-        return _tokenizer()
-    except Exception:
-        return None
+    def __init__(self):
+        super().__init__("人名の辞書を読み込めませんでした。名前の推定ができないので止めました。"
+                         "アプリを入れ直してください。")
+
+
+def _sudachi():
+    """人名の辞書（SudachiPy）。読めなければ DictionaryError（推定が黙って止まらないように）。"""
+    from .namesplit import _tokenizer
+
+    try:
+        tok = _tokenizer()
+    except Exception as e:
+        raise DictionaryError() from e
+    if tok is None:
+        raise DictionaryError()
+    return tok
 
 
 def _looks_like_name(word: str, tok) -> bool:
     """推定した語が人名らしいか。ふつうの名詞だけでできていれば人名ではないとみる。"""
     if word in _NAME_STOP or any(word.startswith(s) for s in ("株式", "有限", "合同", "本件", "訴訟", "代理")):
         return False
-    if tok is None:
-        return True
     ms = list(tok.tokenize(word))
     for m in ms:
         pos = m.part_of_speech()
@@ -283,6 +314,7 @@ class Detector:
     rejected: set[str] = field(default_factory=set)  # ×にした語（比べる形）
     extra_names: list[str] = field(default_factory=list)  # ファイル名などから推定した名前
     use_fuzzy: bool = True
+    use_candidates: bool = True  # 書き出しでは False（推定は置換表の語を押しのけないように）
 
     def _table_keys(self):
         seen: dict[str, tuple[str, str, str]] = {}
@@ -308,6 +340,7 @@ class Detector:
 
         keys = self._table_keys()
         table_keys = {k for k, _ in keys}
+        symbols = known_symbols(self.table)
 
         # 1・2. 置換表の語と1文字違い。長い語から順に、同じ長さの語の完全一致 → 1文字違いの順に探す
         #（「山田」だけの行より先に「山田太郎」と1文字違いの「山田次郎」を見る）
@@ -319,7 +352,7 @@ class Detector:
             for k, (symbol, kind, _real) in group:
                 for i in _find_all(cs, k):
                     j = i + L
-                    if not free(i, j) or not _boundary_ok(nt, i, j) or _within_symbol(cs, i, j):
+                    if not free(i, j) or not _boundary_ok(nt, i, j) or _within_symbol(cs, i, j, symbols):
                         continue
                     if L == 1 and not _has_context(cs, i, j):
                         continue  # 1文字の語は「林さん」「原告林」のような形のときだけ
@@ -344,6 +377,8 @@ class Detector:
                     w = cs[i:j]
                     if "【" in w or "】" in w or w in table_keys or w in self.rejected:
                         continue
+                    if _within_symbol(cs, i, j, symbols):
+                        continue
                     if any(unicodedata.category(c)[0] in "PZS" for c in w if c not in k):
                         continue  # 句読点・記号との違いは読み違いとみない
                     if len(w) != L and (L < FUZZY_INDEL_MIN_LEN or not _indel_ok(w, k) or _mostly_digits(k)):
@@ -363,21 +398,23 @@ class Detector:
                 ci, cj = cr[0], cr[-1] + 1
                 if kind == "電話番号" and not _phone_ok(cs[ci:cj]):
                     continue
-                if cs[ci:cj] in self.rejected or not free(ci, cj):
+                if cs[ci:cj] in self.rejected or not free(ci, cj) or _within_symbol(cs, ci, cj, symbols):
                     continue
                 claim(_Found(ci, cj, kind, PATTERN))
 
         # 4. 推定
-        for f in self._candidates(nt):
+        for f in (self._candidates(nt, symbols) if self.use_candidates else []):
             w = cs[f.a:f.b]
-            if w in self.rejected or w in table_keys or len(w) < 2:
+            if w in self.rejected or w in table_keys or len(w) < 2 or _within_symbol(cs, f.a, f.b, symbols):
                 continue
             over = [g for g in found if g.a < f.b and f.a < g.b]
             if not over:
                 claim(f)
                 continue
-            # 「山田」だけが表にあって「山田太郎」を推定したときは、推定のほうを出す
-            if all(g.status == TABLE and g.kind in (KIND_SEI, KIND_MEI, KIND_PERSON) and f.a <= g.a and g.b <= f.b
+            # 「山田」だけが表にあって「山田太郎」を推定したときは、確認画面では推定のほうを出す。
+            # 書き出しは use_candidates=False で調べ直すので、決めないまま書き出しても「山田」は隠れる
+            # （表に氏名で入っている人が中にあるときは、2人分がつながっただけなので推定にしない）
+            if all(g.status == TABLE and g.kind in (KIND_SEI, KIND_MEI) and f.a <= g.a and g.b <= f.b
                    for g in over) and f.kind == KIND_PERSON:
                 for g in over:
                     found.remove(g)
@@ -393,7 +430,7 @@ class Detector:
 
     # --- 推定 ---
 
-    def _candidates(self, nt: NormText) -> list[_Found]:
+    def _candidates(self, nt: NormText, symbols: set[str]) -> list[_Found]:
         out: list[_Found] = []
         cs = nt.compact
         tok = _sudachi()
@@ -417,8 +454,7 @@ class Detector:
             if len(w) >= 2 and _looks_like_name(w, tok):
                 out.append(_Found(a, a + len(w), KIND_PERSON, CANDIDATE, reason="敬称から"))
         # 人名（辞書）
-        if tok is not None:
-            out.extend(self._dictionary_names(cs, tok))
+        out.extend(self._dictionary_names(cs, tok, symbols))
         # ファイル名などから推定した名前
         for name in self.extra_names:
             k = key_of(name)
@@ -467,11 +503,11 @@ class Detector:
                 kept.append(f)
         return kept
 
-    def _dictionary_names(self, cs: str, tok) -> list[_Found]:
+    def _dictionary_names(self, cs: str, tok, symbols: set[str]) -> list[_Found]:
         out: list[_Found] = []
         pos_line = 0
-        for line in re.split(r"(【[^】]*】)", cs):
-            if line.startswith("【"):
+        for line in re.split(r"(【[^【】]*】)", cs):
+            if line.startswith("【") and line.endswith("】") and line[1:-1] in symbols:
                 pos_line += len(line)
                 continue
             ms = list(tok.tokenize(line)) if line else []
@@ -481,6 +517,9 @@ class Detector:
                 if pos[1] == "固有名詞" and pos[2] == "人名":
                     run = [ms[k]]
                     while k + 1 < len(ms) and ms[k + 1].part_of_speech()[2] == "人名":
+                        nxt = ms[k + 1].part_of_speech()[3]
+                        if nxt == "姓" and run[-1].part_of_speech()[3] == "名":
+                            break  # 名の次の姓は別の人（行をまたいで2人の名前がつながったときなど）
                         k += 1
                         run.append(ms[k])
                     a, b = run[0].begin(), run[-1].end()
@@ -499,7 +538,7 @@ def names_in_filename(stem: str) -> list[str]:
     tok = _sudachi()
     names: list[str] = []
     for part in re.split(r"[_\-\s　()（）・,、.\[\]【】]+", unicodedata.normalize("NFKC", stem)):
-        if len(part) < 2 or tok is None:
+        if len(part) < 2:
             continue
         ms = list(tok.tokenize(part))
         run: list = []

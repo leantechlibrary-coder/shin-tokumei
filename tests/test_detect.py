@@ -110,3 +110,18 @@ def test_candidate_full_name_wins_over_surname_entry(splitter):
 def test_names_in_filename():
     assert names_in_filename("山田太郎_訴状") == ["山田太郎"]
     assert names_in_filename("20231201_準備書面(1)") == []
+
+
+def test_real_name_in_non_symbol_brackets_is_found(splitter):
+    t = table_with(splitter, "山田 太郎")
+    hits = Detector(t).detect("【申立人　山田太郎】の主張")
+    assert [(h.status, h.text) for h in hits] == [(TABLE, "山田太郎")]
+    # 手でマスクの記号や、置換表の記号の中は見ない
+    assert Detector(t).detect("【マスク】と【氏A名A】") == []
+
+
+def test_export_detector_keeps_table_surname_under_candidate():
+    t = ReplacementTable("事件", [])
+    t.add_entry("林", "氏")
+    assert [(h.status, h.text) for h in Detector(t).detect("原告林花子は")] == [(CANDIDATE, "林花子")]
+    assert [(h.status, h.text) for h in Detector(t, use_candidates=False).detect("原告林花子は")] == [(TABLE, "林")]

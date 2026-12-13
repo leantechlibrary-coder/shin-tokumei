@@ -2,10 +2,13 @@
 
 書き出しの決まり（仕様書「3. PDFを匿名化」「8. 安全と堅牢さ」）:
 - ページを全部画像にして作り直す。隠す場所は画像に白い箱と記号を焼き込む（上に箱を重ねるだけにはしない）。
-- 元の文字の層・注釈・しおり・メタデータは残さない。
+- 注釈・フォームの文字は、読むときにページへ焼き付けて本文と同じように調べる（pdf_text.open_pdf）。
+  書き出すPDFには、元の文字の層・注釈・フォーム・しおり・添付ファイル・メタデータを残さない。
 - 読み取った文字に置換をかけた文字の層を、見えない文字として付け直す。
+- 書き出すときは推定を使わずに調べ直す（決めていない推定が、置換表の語を押しのけないように）。
 - 書き出す前に、付け直した文字の層と、画像（OCRで読み直す）の両方で、置換表の語や番号が残っていないか確かめる。
-  残っていたら書き出さない。
+  1文字の語も、「原告林」「林さん」のような形なら確かめる。残っていたら書き出さない。
+- 1文字違いを全部決めていなければ書き出さない（画面だけでなく、ここでも止める）。
 - ファイル名の実名は記号に置き換える（人名などは【】なし、番号は【】付き）。ファイル名も確かめる。
 - 一時ファイルに書いてから正式な名前に付け替える。同じ名前があれば (2) を付ける。元のファイルは読むだけ。
 """
@@ -20,10 +23,10 @@ from pathlib import Path
 from typing import Callable
 
 from . import applog
-from .detect import CANDIDATE, FUZZY, PATTERN, PATTERNS, TABLE, Detector, Hit, NormText, key_of, names_in_filename
-from .detect import _phone_ok, _within_symbol
+from .detect import CANDIDATE, FUZZY, PATTERN, PATTERNS, TABLE, Detector, DictionaryError, Hit, NormText, key_of
+from .detect import _has_context, _phone_ok, _within_symbol, known_symbols, names_in_filename
 from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
-from .pdf_text import PageText, PdfDoc, PdfError, open_pdf, read_pdf
+from .pdf_text import PageText, PdfDoc, PdfError, _text_layer_chars, open_pdf, read_pdf
 from .secure_file import atomic_write_bytes
 from .symbols import strip_brackets, wrap
 from .table import KIND_FIXED, KIND_MEI, KIND_PERSON, KIND_SEI, ReplacementTable
@@ -98,11 +101,11 @@ class AnonSession:
     def load(self, job: PdfJob, ocr_engine=None, progress=None) -> None:
         try:
             job.doc = read_pdf(job.path, ocr_engine, progress)
-        except PdfError as e:
+            job.filename_names = names_in_filename(job.path.stem)
+            self.analyze(job)
+        except (PdfError, DictionaryError) as e:
+            job.doc = None
             job.error = str(e)
-            return
-        job.filename_names = names_in_filename(job.path.stem)
-        self.analyze(job)
 
     def analyze(self, job: PdfJob) -> None:
         """全ページを調べる。番号は自動で置換表に入れる。fastモードでは候補も1文字違いも自動で入れる。"""
@@ -368,9 +371,15 @@ def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ())
     return safe_filename(s, max_len=120)
 
 
+def _drop_symbols(text: str, table: ReplacementTable) -> str:
+    """置換表の記号【…】だけを取り除く。中身が記号でない【】（元の名前の【鈴木花子】など）は残す。"""
+    symbols = known_symbols(table)
+    return re.sub(r"【([^【】]*)】", lambda m: "_" if key_of(m.group(1)) in symbols else m.group(0), text)
+
+
 def filename_leftovers(name: str, table: ReplacementTable, extra_names: list[str] = ()) -> list[str]:
     """ファイル名に残っている置換表の語・推定した名前。"""
-    k = key_of(re.sub(r"【[^】]{1,20}】", "_", name))
+    k = key_of(_drop_symbols(name, table))
     words = []
     for e in table.entries:
         rk = key_of(e.real)
@@ -390,13 +399,18 @@ def _check_keys(table: ReplacementTable) -> list[tuple[str, str]]:
     seen = {}
     for e in table.entries:
         k = key_of(e.real)
-        if len(k) >= 2 and k not in seen:
+        if k and k not in seen:
             seen[k] = e.real
     return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
 
 
-def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str]) -> list[tuple[str, int, int]]:
-    """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。記号【…】の中は見ない。"""
+def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str],
+                           symbols: set[str]) -> list[tuple[str, int, int]]:
+    """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。
+
+    置換表の記号【…】の中だけは見ない（元の文書の【申立人 山田太郎】のような【】の中は見る）。
+    1文字の語は、隠すときと同じく「原告林」「林さん」のような形のときだけ数える。
+    """
     nt = NormText(text)
     cs = nt.compact
     out = []
@@ -404,7 +418,7 @@ def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set
         i = cs.find(k)
         while i >= 0:
             j = i + len(k)
-            if not _within_symbol(cs, i, j):
+            if not _within_symbol(cs, i, j, symbols) and (len(k) > 1 or _has_context(cs, i, j)):
                 s, e = nt.span_from_compact(i, j)
                 out.append((real, s, e))
             i = cs.find(k, i + 1)
@@ -416,7 +430,7 @@ def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set
             w = cs[cr[0]:cr[-1] + 1]
             if kind == "電話番号" and not _phone_ok(w):
                 continue
-            if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1):
+            if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1, symbols):
                 continue
             s, e = nt.span_from_norm(m.start(), m.end())
             out.append((w, s, e))
@@ -431,7 +445,7 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
 
     from .pdf_text import render
 
-    det = Detector(table, rejected, use_fuzzy=False)
+    det = Detector(table, rejected, use_fuzzy=False, use_candidates=False)
     src = open_pdf(job.path)
     out = pymupdf.open()
     images = []
@@ -493,26 +507,32 @@ def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], oc
     import pymupdf
 
     keys = _check_keys(table)
+    symbols = known_symbols(table)
     left: list[Leftover] = []
     doc = pymupdf.open(stream=data, filetype="pdf")
     try:
         for i, page in enumerate(doc):
-            text = page.get_text("text")
-            for word, _s, _e in find_leftovers_in_text(text, keys, rejected):
-                rects = page.search_for(word)
+            chars = _text_layer_chars(page)
+            pt = PageText(i, page.rect.width, page.rect.height, chars, "text")
+            for word, a, b in find_leftovers_in_text(pt.text, keys, rejected, symbols):
+                rects = hit_rects(pt, a, b)
                 if not rects:
                     left.append(Leftover("文字の層", i, None, word))
                 for r in rects:
-                    left.append(Leftover("文字の層", i, (r.x0, r.y0, r.x1, r.y1), word))
-            if doc.metadata and any(v for k, v in doc.metadata.items() if k not in ("format", "encryption")):
-                left.append(Leftover("文字の層", None, None, "メタデータ"))
+                    left.append(Leftover("文字の層", i, r, word))
+            if list(page.annots()) or list(page.widgets()):
+                left.append(Leftover("文字の層", i, None, "注釈・フォーム"))
+        if doc.metadata and any(v for k, v in doc.metadata.items() if k not in ("format", "encryption")):
+            left.append(Leftover("文字の層", None, None, "メタデータ"))
+        if doc.get_toc() or doc.embfile_count():
+            left.append(Leftover("文字の層", None, None, "しおり・添付ファイル"))
     finally:
         doc.close()
     if ocr_engine is not None:
         s = 72.0 / dpi
         for i, img in enumerate(images):
             for line in ocr_engine.recognize(np.asarray(img.convert("RGB"))):
-                for word, a, b in find_leftovers_in_text(line.text, keys, rejected):
+                for word, a, b in find_leftovers_in_text(line.text, keys, rejected, symbols):
                     boxes = line.char_boxes or []
                     sel = [boxes[k] for k in range(a, min(b, len(boxes)))]
                     if not sel:
@@ -531,6 +551,10 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
     if job.doc is None:
         raise PdfError(job.error or "PDFを読めていません。")
     out_dir = Path(out_dir)
+    pending = unresolved_fuzzy(job, table, set(rejected))
+    if pending:
+        applog.stage("pdf_export_blocked")
+        return ExportResult(None, pending)
     applog.stage("pdf_export_build")
     data, images = build_pdf(job, table, set(rejected), dpi,
                              (lambda i, n: progress("作っています", i, n)) if progress else None)
@@ -551,6 +575,17 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
     job.output = path
     applog.stage("pdf_export_done")
     return ExportResult(path, [])
+
+
+def unresolved_fuzzy(job: PdfJob, table: ReplacementTable, rejected: set[str]) -> list[Leftover]:
+    """まだ決めていない1文字違い。残っていれば書き出さない（画面の止め方に頼らない）。"""
+    det = Detector(table, rejected, use_candidates=False)
+    out = []
+    for p in job.doc.pages:
+        for h in det.detect(p.text):
+            if h.status == FUZZY:
+                out.append(Leftover("1文字違い", p.index, None, clean_real(h.text)))
+    return out
 
 
 def masks_for_leftovers(job: PdfJob, leftovers: list[Leftover]) -> int:

@@ -134,8 +134,11 @@ class _Worker(QObject):
 
 
 def _friendly(e: Exception) -> str:
+    from ..core.detect import DictionaryError
     from ..core.ocr_engine import ModelsNotReady
 
+    if isinstance(e, DictionaryError):
+        return str(e)
     if isinstance(e, ModelsNotReady):
         return "OCRのモデルが見つからないか、壊れています。アプリを入れ直してください。"
     if isinstance(e, MemoryError):
@@ -838,9 +841,15 @@ class PdfWindow(QWidget):
         if fname:
             lines.append("ファイル名に名前が残っています：" + "、".join(dict.fromkeys(fname))
                          + "。右の「推定した候補」で○か×を選んでください。")
+        fuzzy = [lo.word for lo in result.leftovers if lo.where == "1文字違い"]
+        if fuzzy:
+            lines.append("1文字違いがまだ決まっていません：" + "、".join(dict.fromkeys(fuzzy))
+                         + "。右の「1文字違い」で決めてください。")
         other = [lo for lo in result.leftovers if lo.where == "文字の層" and lo.rect is None]
         if other:
-            lines.append(f"文字の層に場所の分からない語が{len(other)}か所あります。そのページを手でマスクしてください。")
+            lines.append(f"文字の層に場所の分からないものが{len(other)}か所あります（"
+                         + "・".join(dict.fromkeys(lo.word if lo.page is None else f"{lo.page + 1}ページ" for lo in other))
+                         + "）。そのページを手でマスクしてください。")
         if self.current is job:
             self.refresh_lists()
             self.draw_page()
