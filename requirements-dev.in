@@ -1,0 +1,6 @@
+# テストに要るもの:
+#   pip-compile --generate-hashes --output-file=requirements-dev.txt requirements-dev.in
+-c requirements.txt
+pytest
+pytest-qt
+colorama  # Windowsでpytestが使う

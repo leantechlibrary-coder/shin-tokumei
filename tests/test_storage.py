@@ -1,0 +1,150 @@
+import os
+import sys
+import time
+
+import pytest
+from openpyxl import load_workbook
+
+from conftest import FakeProtector
+from shin_tokumei.core.storage import EXT, KEEP_BACKUPS, StorageError, TableStore
+from shin_tokumei.core.table import ReplacementTable
+
+
+def make_table(splitter):
+    t = ReplacementTable("山田太郎の件")
+    t.add_person("山田 太郎", splitter)
+    t.add_entry("甲社", "会社")
+    return t
+
+
+def test_save_is_encrypted_and_roundtrips(tmp_path, protector, splitter):
+    store = TableStore(tmp_path / "表", protector)
+    table, path = store.create("山田太郎の件")
+    table.add_person("山田 太郎", splitter)
+    store.save(table, path)
+    data = path.read_bytes()
+    assert path.suffix == EXT
+    assert "山田".encode() not in data  # 平文では残らない
+    assert "山田".encode("utf-16-le") not in data
+    loaded = store.load(path)
+    assert loaded.case_name == "山田太郎の件"
+    assert loaded.symbol_for("山田 太郎") == "氏A名A"
+
+
+def test_other_account_cannot_open(tmp_path, splitter):
+    store = TableStore(tmp_path, FakeProtector("me"))
+    _, path = store.create("事件")
+    other = TableStore(tmp_path, FakeProtector("someone-else"))
+    with pytest.raises(Exception):
+        other.load(path)
+    infos = other.list_tables()
+    assert infos[0].case_name is None and infos[0].error
+
+
+def test_refuses_anonymized_folder(tmp_path, protector):
+    store = TableStore(tmp_path / "匿名化済み" / "表", protector)
+    with pytest.raises(StorageError):
+        store.create("事件")
+    ok = TableStore(tmp_path / "表", protector)
+    t, _ = ok.create("事件")
+    with pytest.raises(StorageError):
+        ok.save(t, tmp_path / "匿名化済み" / "事件.tokumei")
+    with pytest.raises(StorageError):
+        ok.export_xlsx(t, tmp_path / "匿名化済み" / "表.xlsx")
+
+
+def test_same_case_name_does_not_overwrite(tmp_path, protector):
+    store = TableStore(tmp_path, protector)
+    _, p1 = store.create("事件")
+    _, p2 = store.create("事件")
+    assert p1 != p2
+    assert p2.name == "事件(2).tokumei"
+
+
+def test_unsafe_case_name_becomes_safe_filename(tmp_path, protector):
+    store = TableStore(tmp_path, protector)
+    t, p = store.create('令和5年(ワ)第1号 a/b:c*?"<>|')
+    assert p.parent == tmp_path
+    assert store.load(p).case_name == t.case_name
+
+
+def test_backup_before_overwrite_and_keeps_generations(tmp_path, protector, splitter):
+    store = TableStore(tmp_path, protector)
+    table, path = store.create("事件")
+    for i in range(KEEP_BACKUPS + 3):
+        table.add_entry(f"会社{i}", "会社")
+        store.save(table, path)
+    backups = store.backups_of(path)
+    assert len(backups) == KEEP_BACKUPS
+    for b in backups:
+        assert "会社".encode() not in b.read_bytes()  # 控えも暗号化したまま
+    # 控えは一覧に出ない
+    assert [i.path for i in store.list_tables()] == [path]
+
+
+def test_no_temp_files_left(tmp_path, protector, splitter):
+    store = TableStore(tmp_path, protector)
+    table, path = store.create("事件")
+    store.save(table, path)
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_list_orders_by_recent(tmp_path, protector):
+    store = TableStore(tmp_path, protector)
+    _, a = store.create("古い事件")
+    time.sleep(1.1)
+    _, b = store.create("新しい事件")
+    assert [i.case_name for i in store.list_tables()] == ["新しい事件", "古い事件"]
+    recent = {a.name: "2999-01-01T00:00:00"}
+    assert [i.case_name for i in store.list_tables(recent)] == ["古い事件", "新しい事件"]
+
+
+def test_export_neutralizes_formulas_and_import_roundtrips(tmp_path, protector, splitter):
+    store = TableStore(tmp_path, protector)
+    t = make_table(splitter)
+    t.add_entry("=HYPERLINK(\"http://example.invalid\")", "その他")
+    t.add_entry("+81-3-0000-0000", "電話番号")
+    t.add_entry("-1", "その他")
+    t.add_entry("@foo", "その他")
+    dest = tmp_path / "書き出し.xlsx"
+    store.export_xlsx(t, dest)
+
+    wb = load_workbook(dest)
+    ws = wb.active
+    for row in ws.iter_rows(min_row=4):
+        for cell in row:
+            assert cell.data_type == "s"  # 式として入っていない
+    values = [ws.cell(r, 2).value for r in range(4, ws.max_row + 1)]
+    assert "=HYPERLINK(\"http://example.invalid\")" in values  # 値はそのまま
+    assert ws["A4"].value == "【氏A名A】"
+
+    back = store.import_xlsx(dest)
+    assert back.case_name == t.case_name
+    assert [(e.symbol, e.real, e.kind) for e in back.entries] == [(e.symbol, e.real, e.kind) for e in t.entries]
+
+
+def test_import_rejects_other_xlsx(tmp_path, protector):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    wb.active["A1"] = "なにか"
+    p = tmp_path / "other.xlsx"
+    wb.save(p)
+    with pytest.raises(StorageError):
+        TableStore(tmp_path, protector).import_xlsx(p)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="ファイルのロックはWindowsの動き")
+def test_export_to_locked_file_gives_clear_error(tmp_path, protector, splitter):
+    import msvcrt
+
+    store = TableStore(tmp_path, protector)
+    dest = tmp_path / "locked.xlsx"
+    store.export_xlsx(make_table(splitter), dest)
+    fh = open(dest, "r+b")
+    try:
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, os.path.getsize(dest))
+        with pytest.raises(StorageError, match="開いたまま"):
+            store.export_xlsx(make_table(splitter), dest)
+    finally:
+        fh.close()
