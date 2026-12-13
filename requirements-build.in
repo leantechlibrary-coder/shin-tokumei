@@ -1,0 +1,7 @@
+# ビルド（PyInstaller）に要るもの:
+#   pip-compile --allow-unsafe --generate-hashes --output-file=requirements-build.txt requirements-build.in
+# pefile・pywin32-ctypes はWindowsでだけ PyInstaller が使う（Linuxで作ると抜けるので名前を書いておく）
+-c requirements.txt
+pyinstaller
+pefile
+pywin32-ctypes

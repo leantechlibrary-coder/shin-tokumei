@@ -34,6 +34,11 @@
 - 置換表では、同じ記号を別の種類の語に使わせない（同じ種類なら別表記）。いつもの語句に置換表の記号と同じ形（会社A など）は使わせない。
 - 書き出し直しで前のファイルを置き換えるのは、同じフォルダにあって中身がツールの書いたまま（SHA-256が同じ）のときだけ。ほかは残して知らせる。
 
+## ビルド
+- packaging/shin-tokumei.spec（PyInstaller、onedir）。OCRのモデルは実行ファイルの隣の models/onnx に置く。
+- .github/workflows/build.yml がWindowsで作り、ビルドしたアプリを --self-check で確かめてから、ZIPを下書きのReleaseにだけ置く（同じブランチの前の下書きは置き換える）。
+- ビルドの部品は requirements-build.in（pip-compile --allow-unsafe --generate-hashes）。
+
 ## 記録ルール
 - このファイルには方針・ルール・前提だけを短く書く。
 - 作業ログと判断の経緯は docs/notes.md に日付つきで追記する。
