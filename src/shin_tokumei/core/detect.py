@@ -239,9 +239,10 @@ def _find_all(s: str, sub: str):
 
 _D = r"[-ー]"
 PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("メール", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
+    # 語の途中から始めない（長い英数字の並びで、始めの位置ごとに末尾まで見直して遅くならないように）
+    ("メール", re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
     ("電話番号", re.compile(
-        r"(?<![\d-])(?:\+81[- ]?(?:\(0\))?|0)\d{1,4}(?:[- ()ー.・_~]{1,2}\d{1,4}){1,2}(?![\d-])"
+        r"(?<![\d-])(?:\+81[- ]?(?:\(0\))?|0)\d{1,4}(?:[- ()ー.・_~〜]{1,2}\d{1,4}){1,2}(?![\d-])"
         r"|(?<![\d-])0\d{9,10}(?![\d-])|(?<![\d+])\+81\d{9,10}(?!\d)")),
     ("事件番号", re.compile(
         r"(?:(?:令和|平成|昭和)\s*(?:元|\d{1,2})|\d{4})\s*年\s*\(\s*[^\s()]{1,6}\s*\)\s*第?\s*\d{1,6}\s*号")),
@@ -251,7 +252,7 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
 ]
 
 
-_NUMBER_FORM = re.compile(r"[〒+]?[0-9\-().・/ー_~]+")
+_NUMBER_FORM = re.compile(r"[〒+]?[0-9\-().・/ー_~〜]+")
 
 
 def number_digits(text: str) -> str | None:
@@ -272,6 +273,7 @@ def number_digits(text: str) -> str | None:
 _NUM_SEP = r"[\s\-.・()ー‐/_~～〜]"
 _NUM_GROUPS = re.compile(r"(?:[+＋]\s?81" + _NUM_SEP + r"*)?[0-9０-９]+(?:" + _NUM_SEP + r"{1,2}[0-9０-９]+)*")
 MIN_NUMBER_DIGITS = 4
+LOST_ZERO_SURE_DIGITS = 6  # 先頭の0が消えた形を、単位が付いていても番号とみる桁数
 # 先頭の0が消えた形（0012345 → 12345）を数と見ないときの、すぐ後ろ・すぐ前の字（金額・日付・数量など）
 _UNIT_AFTER = tuple("円年月日時分秒%％件個人名枚回歳才万億千台本冊通箇号条項番階点倍") + ("ヶ月", "か月", "カ月")
 _UNIT_BEFORE = tuple("¥￥$＄第約")
@@ -312,6 +314,8 @@ class NumberKeys:
                 continue
             self.digits.setdefault(d, e.symbol)
             self.values.setdefault(v, e.symbol)
+        # 国番号（81）が付いた形もあるので、2桁多くまで試す
+        self.max_digits = max((len(d) for d in self.digits), default=0) + 2
 
     def __bool__(self) -> bool:
         return bool(self.digits)
@@ -320,7 +324,7 @@ class NumberKeys:
         v = numeric_value(text)
         return self.values.get(v) if v else None
 
-    def _lookup(self, raw: str, before: str, after: str) -> str | None:
+    def _lookup(self, raw: str, before: str, after: str, short_values: bool) -> str | None:
         d = number_digits(raw)
         if not d:
             return None
@@ -328,17 +332,34 @@ class NumberKeys:
         if sym is None and d.startswith("81") and 11 <= len(d) <= 12 and "+" not in raw:
             sym = self.digits.get("0" + d[2:])  # 「+」の取れた国番号つきの電話番号
         if sym is None and not d.startswith("0") and "+" not in raw:
-            # 先頭の0が消えた番号。金額・日付・数量（123456円、第12345号）とは見ない
-            if not after.lstrip().startswith(_UNIT_AFTER) and not before.rstrip().endswith(_UNIT_BEFORE):
-                sym = self.values.get(d)
+            sym = self._lost_zero(d, before, after, short_values)
         return sym
 
-    def runs(self, text: str, min_digits: int = 0) -> list[tuple[int, int, str]]:
+    def _lost_zero(self, d: str, before: str, after: str, short_values: bool) -> str | None:
+        """先頭の0が消えた番号（0123456 → 123456）。
+
+        - すぐ前が英字・$ なら見ない（数式のセルの番地 B12345、$B$12345）。
+        - 6桁以上は、単位が付いていても同じ番号とみる（123456号・第123456 で漏れないように。偶然の一致はまれ）。
+        - 5桁以下は、金額・日付・数量（12345円、第12345号）と、数字だけの値（short_values=False：図の位置や
+          長さ）のときは見ない。
+        """
+        if before[-1:].isascii() and (before[-1:].isalpha() or before[-1:] == "$"):
+            return None
+        if len(d) < LOST_ZERO_SURE_DIGITS:
+            if not short_values:
+                return None
+            if after.lstrip().startswith(_UNIT_AFTER) or before.rstrip().endswith(_UNIT_BEFORE):
+                return None
+        return self.values.get(d)
+
+    def runs(self, text: str, min_digits: int = 0, short_values: bool = True) -> list[tuple[int, int, str]]:
         """文の中の番号（区切りでつながった数字の並び）で、置換表の番号と同じもの：(始め, 終わり, 記号)。
 
         区切りでつながった並び（「電話 03 1234 5678 内線 12」）は、つながりの一部が番号のこともあるので、
-        数字のまとまりを長いほうから当てていく。前後が数字に続くところは見ない。
+        数字のまとまりを長いほうから当てていく。置換表のいちばん長い番号より数字が多い並びは試さない
+        （数字の続く表でも、時間が数字の数に比例するように）。前後が数字に続くところは見ない。
         min_digits: これより短い数字の並びは見ない（属性の値の、長さや位置の数字とぶつからないように）。
+        short_values: False なら、先頭の0が消えた5桁以下の番号は見ない（数字だけの値）。
         """
         out: list[tuple[int, int, str]] = []
         if not self.digits:
@@ -350,21 +371,28 @@ class NumberKeys:
             seg = m.group()
             groups = [(g.start() + s0, g.end() + s0) for g in re.finditer(r"[0-9０-９]+", seg)]
             plus = seg.lstrip().startswith(("+", "＋"))
-            used = [False] * len(groups)
             n = len(groups)
-            for size in range(n, 0, -1):
-                for i in range(0, n - size + 1):
-                    if any(used[i:i + size]):
-                        continue
-                    a = s0 if (plus and i == 0) else groups[i][0]
-                    b = groups[i + size - 1][1]
-                    if sum(1 for c in text[a:b] if c.isdigit()) < min_digits:
-                        continue
-                    sym = self._lookup(text[a:b], text[max(0, a - 2):a], text[b:b + 3])
-                    if sym:
-                        out.append((a, b, sym))
-                        for k in range(i, i + size):
-                            used[k] = True
+            cands = []
+            for i in range(n):
+                count = 0
+                for j in range(i, n):
+                    count += groups[j][1] - groups[j][0]
+                    if count > self.max_digits:
+                        break
+                    if count >= min_digits:
+                        cands.append((j - i + 1, i, j))
+            cands.sort(key=lambda c: (-c[0], c[1]))
+            used = [False] * n
+            for _size, i, j in cands:
+                if any(used[i:j + 1]):
+                    continue
+                a = s0 if (plus and i == 0) else groups[i][0]
+                b = groups[j][1]
+                sym = self._lookup(text[a:b], text[max(0, a - 2):a], text[b:b + 3], short_values)
+                if sym:
+                    out.append((a, b, sym))
+                    for k in range(i, j + 1):
+                        used[k] = True
         return sorted(out)
 
 

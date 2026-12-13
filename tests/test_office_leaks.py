@@ -202,7 +202,8 @@ def test_pivot_number_in_another_form_is_found():
 def test_csv_newline_inside_quoted_cell(tmp_path):
     src = f'氏名,住所\n{NAME},"東京都新宿区\n西新宿二丁目"\n次,行\n'.encode("utf-8")
     out = check_both("csv", src, secrets=["新宿"])
-    assert out.decode() == "氏名,住所\n【氏A名A】,\"【住所A】\"\n次,行\n"
+    # 語の中の改行は、記号の後ろに残す（行の数を変えない）
+    assert out.decode() == "氏名,住所\n【氏A名A】,\"【住所A】\n\"\n次,行\n"
     p = tmp_path / "a.csv"
     p.write_bytes(src)
     assert [u.where for u in read_office(p).units] == ["1行目", "2行目", "4行目"]

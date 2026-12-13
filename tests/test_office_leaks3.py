@@ -58,11 +58,20 @@ def test_more_number_forms(text, secret):
     assert "番号" in out.decode()
 
 
-def test_amount_is_not_taken_for_an_account_without_zero():
-    t = table()  # 0123456 がある
+def test_short_amount_is_not_taken_for_an_account_without_zero():
+    """5桁以下で0が消えた形は、単位が付いていたら金額などとみる。"""
+    t = ReplacementTable("x", [])
+    t.add_entry("0012345", "口座番号")
     r = office.Replacer(t)
-    for text in ("代金 123456円", "123456 円", "¥123456"):
+    for text in ("代金 12345円", "12345 円", "¥12345", "第12345号"):
         assert office.preview(text, r) == text
+
+
+@pytest.mark.parametrize("text", ["123456号", "第123456", "123456円", "口座 123456 番"])
+def test_long_account_without_zero_next_to_a_unit_is_replaced(text):
+    """6桁以上は、単位が付いていても漏らさない（偶然の一致はまれ）。"""
+    out = check_both("txt", text.encode("utf-8"), secrets=["123456"])
+    assert "【口座番号" in out.decode()
 
 
 def test_zero_lost_number_in_an_unhandled_attribute():

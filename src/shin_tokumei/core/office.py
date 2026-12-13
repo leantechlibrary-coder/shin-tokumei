@@ -135,18 +135,19 @@ class Replacer:
         self.det = Detector(table, set(rejected), use_fuzzy=False, use_candidates=False)
         self.numbers = NumberKeys(table)
 
-    def matches(self, text: str) -> list[tuple[int, int, str]]:
-        """(始め, 終わり, 記号)。置換表の語と、ハイフンのない番号。重なったら置換表の語を先にとる。"""
+    def matches(self, text: str, short_values: bool = True) -> list[tuple[int, int, str]]:
+        """(始め, 終わり, 記号)。置換表の語と、ハイフンのない番号。重なったら置換表の語を先にとる。
+        short_values=False：先頭の0が消えた5桁以下の番号は見ない（図の位置など、数字だけの値）。"""
         if not text or not text.strip():
             return []
         out = [(h.start, h.end, h.symbol) for h in self.det.detect(text) if h.status == TABLE and h.symbol]
-        for s, e, sym in self.numbers.runs(text):
+        for s, e, sym in self.numbers.runs(text, short_values=short_values):
             if not any(s < b and a < e for a, b, _ in out):
                 out.append((s, e, sym))
         return sorted(out)
 
-    def edits(self, text: str, as_name: bool = False) -> Edits:
-        return [(s, e, bare(sym) if as_name else wrap(sym)) for s, e, sym in self.matches(text)]
+    def edits(self, text: str, as_name: bool = False, short_values: bool = True) -> Edits:
+        return [(s, e, bare(sym) if as_name else wrap(sym)) for s, e, sym in self.matches(text, short_values)]
 
     def number(self, value: str | None) -> str | None:
         """数値のセルが置換表の番号と同じ数なら、その記号（【】付き）。"""
@@ -193,7 +194,7 @@ def _quote_literal(text: str) -> str:
 def _replace_formula_code(code: str, replacer: Replacer) -> str:
     """数式の "..." の外。シート名（!の前、'…'の中）と列名（[…]の中）は【】付き、ほかの名前（名前の定義・
     テーブル名）は【】なしの形にする（名前の定義やテーブル名を同じ形に変えるので、参照がそろう）。"""
-    ms = replacer.matches(code)
+    ms = replacer.matches(code, short_values=False)  # 数式の中の短い数（番地・定数）は番号とみない
     if not ms:
         return code
     edits: Edits = []
@@ -238,28 +239,30 @@ class Sink:
         self.warnings: list[str] = []
         self.notes: list[str] = []  # 書いたときに知らせること（数値のセルを文字にした、など）
         self.recalc = False  # Excelに開いたとき計算し直してもらう
+        self.hidden_styles: set[str] = set()  # Wordの、隠し文字にするスタイルのID
 
     @property
     def writing(self) -> bool:
         return self.replacer is not None
 
-    def text(self, where: str, text: str, show: bool = True, as_name: bool = False) -> Edits:
+    def text(self, where: str, text: str, show: bool = True, as_name: bool = False,
+             short_values: bool = True) -> Edits:
         """読むときは集め（show=False は画面に出さないが調べる）、書くときは置き換えを返す。"""
         if not text or not text.strip():
             return []
         if self.replacer is None:
             self.units.append(Unit(len(self.units), where, text, show))
             return []
-        return self.replacer.edits(text, as_name)
+        return self.replacer.edits(text, as_name, short_values)
 
     def string(self, where: str, value: str | None, formula: bool = False, show: bool = True,
-               as_name: bool = False) -> str | None:
+               as_name: bool = False, short_values: bool = True) -> str | None:
         """1つの文字列（属性・1つの要素の文字）。書くときは置き換えた文字を返す。"""
         if not value or not value.strip():
             return value
         if formula:
             return self.formula(where, value, show)
-        edits = self.text(where, value, show, as_name)
+        edits = self.text(where, value, show, as_name, short_values)
         return apply_edits(value, edits) if edits else value
 
     def formula(self, where: str, value: str | None, show: bool = True) -> str | None:
@@ -457,11 +460,25 @@ def text_units(text: str, kind: str) -> list[tuple[str, str]]:
     return [(f"{n}行目", text[s:e]) for n, s, e, _end in _numbered(text, kind)]
 
 
+_BREAK = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _keep_breaks(text: str, edits: Edits) -> Edits:
+    """行をまたいで置き換えた語の中の改行は、記号の後ろに残す（行の数と形が変わらないように）。"""
+    out = []
+    for s, e, rep in edits:
+        breaks = "".join(_BREAK.findall(text[s:e]))
+        out.append((s, e, rep + breaks))
+    return out
+
+
 def _process_text(data: bytes, sink: Sink, kind: str) -> bytes:
     text, enc, bom = _decode(data)
     out = []
     for n, s, e, end in _numbered(text, kind):
-        out.append((sink.string(f"{n}行目", text[s:e]) or "") + text[e:end])
+        body = text[s:e]
+        edits = sink.text(f"{n}行目", body)
+        out.append(apply_edits(body, _keep_breaks(body, edits)) + text[e:end])
     if not sink.writing:
         return data
     try:
@@ -697,7 +714,8 @@ def _merged(sink: Sink, where: str, texts: list, preserve: bool = True, show: bo
             buf.append(ch)
     text = "".join(buf)
     edits = edit_fn(text) if edit_fn is not None else sink.text(where, text, show)
-    hidden = {key for key, (el, slot) in slots.items() if slot == "text" and _hidden_run_text(el)}
+    hidden = {key for key, (el, slot) in slots.items()
+              if slot == "text" and _hidden_run_text(el, sink.hidden_styles)}
     if hidden and any(store[k] for k in hidden):
         # 隠し文字（Wordの「隠し文字」）をはさんだ名前：見える字だけでつなげても調べる。
         # 名前の途中の隠し文字は、名前と一緒に消える
@@ -735,18 +753,70 @@ def _merged(sink: Sink, where: str, texts: list, preserve: bool = True, show: bo
             el.set(q(XML_NS, "space"), "preserve")
 
 
-def _hidden_run_text(el) -> bool:
-    """Wordの隠し文字（文字の書式の w:vanish）の中の文字か。"""
+def _vanish(rpr) -> bool | None:
+    """文字の書式の「隠し文字」：True・False、書いていなければ None。"""
+    if rpr is None:
+        return None
+    v = rpr.find(q(W, "vanish"))
+    if v is None:
+        return None
+    return v.get(q(W, "val"), "true").lower() not in ("0", "false", "off")
+
+
+def _hidden_run_text(el, hidden_styles: set[str] = frozenset()) -> bool:
+    """Wordの隠し文字（文字の書式の w:vanish、または隠し文字にする文字・段落のスタイル）の中の文字か。"""
     if el.tag != q(W, "t"):
         return False
     run = el.getparent()
     if run is None or run.tag != q(W, "r"):
         return False
     rpr = run.find(q(W, "rPr"))
-    if rpr is None:
-        return False
-    v = rpr.find(q(W, "vanish"))
-    return v is not None and v.get(q(W, "val"), "true").lower() not in ("0", "false", "off")
+    direct = _vanish(rpr)
+    if direct is not None:
+        return direct
+    if hidden_styles:
+        rs = rpr.find(q(W, "rStyle")) if rpr is not None else None
+        if rs is not None and rs.get(q(W, "val")) in hidden_styles:
+            return True
+        para = run.getparent()
+        while para is not None and para.tag != q(W, "p"):
+            para = para.getparent()
+        ppr = para.find(q(W, "pPr")) if para is not None else None
+        ps = ppr.find(q(W, "pStyle")) if ppr is not None else None
+        if ps is not None and ps.get(q(W, "val")) in hidden_styles:
+            return True
+    return False
+
+
+def _hidden_styles(pkg: "Package", owners: list[str], sink: Sink) -> set[str]:
+    """隠し文字にするスタイルのID（元のものから継ぐもの basedOn も）。書くときは記号にした形も入れる
+    （スタイルのIDは置き換えるので、本文の rStyle がどちらの形でも当たるように）。"""
+    own: dict[str, bool | None] = {}
+    based: dict[str, str] = {}
+    for owner in owners:
+        for part in pkg.related(owner, "styles"):
+            for st in pkg.xml(part).iter(q(W, "style")):
+                sid = st.get(q(W, "styleId"))
+                if not sid:
+                    continue
+                own[sid] = _vanish(st.find(q(W, "rPr")))
+                b = st.find(q(W, "basedOn"))
+                if b is not None and b.get(q(W, "val")):
+                    based[sid] = b.get(q(W, "val"))
+
+    def hidden(sid: str, seen: set[str]) -> bool:
+        if sid in seen:
+            return False
+        seen.add(sid)
+        v = own.get(sid)
+        if v is not None:
+            return v
+        return sid in based and hidden(based[sid], seen)
+
+    out = {sid for sid in own if hidden(sid, set())}
+    if sink.writing:
+        out |= {apply_edits(sid, sink.replacer.edits(sid, as_name=True)) for sid in out}
+    return out
 
 
 def _set_attr(el, name: str, sink: Sink, where: str, formula: bool = False, as_name: bool = False) -> None:
@@ -771,10 +841,13 @@ def _generic_text(root, sink: Sink, label: str, skip: set[str] = frozenset(), sh
             continue
         if (el.tag not in skip and not (done and done.has(el, "text")) and el.text and el.text.strip()
                 and len(el) == 0):
-            # 位置や大きさの数字だけの文字は、置き換えはするが画面には出さない
-            el.text = sink.string(label, el.text, show=show and not _NUMBERISH.fullmatch(el.text))
+            # 位置や大きさの数字だけの文字は、置き換えはするが画面には出さない。
+            # 先頭の0が消えた短い番号とは比べない（図の位置 12345 などを記号にして壊さないように）
+            num = bool(_NUMBERISH.fullmatch(el.text))
+            el.text = sink.string(label, el.text, show=show and not num, short_values=not num)
         if el is not root and el.tail and el.tail.strip() and not (done and done.has(el, "tail")):
-            el.tail = sink.string(label, el.tail, show=show and not _NUMBERISH.fullmatch(el.tail))
+            num = bool(_NUMBERISH.fullmatch(el.tail))
+            el.tail = sink.string(label, el.tail, show=show and not num, short_values=not num)
 
 
 class _Done:
@@ -857,7 +930,7 @@ def _generic_part(root, sink: Sink, label: str, show: bool = True, depth: int = 
         for a in ("aria-label", "aria-description", "aria-roledescription", "alt", "title"):
             _set_attr(el, a, sink, label)
         for a, v in list(el.attrib.items()):
-            if v.startswith("data:"):
+            if is_data_uri(v):
                 nv = _data_uri_part(v, sink, label, show, depth)
                 if nv != v:
                     el.set(a, nv)
@@ -871,6 +944,7 @@ def _data_uri_part(uri: str, sink: Sink, label: str, show: bool, depth: int) -> 
     if got is None:
         raise OfficeError("図（SVG）の中に、読めない埋め込みのデータがあります。図を貼り付け直してから選んでください。")
     media, data, b64 = got
+    # 書くときは作り直す（種類と base64 だけを残し、name= などの付け足しは落とす）
     if media == "image/svg+xml":
         if depth >= MAX_DEPTH:
             raise OfficeError("図（SVG）の入れ子が深すぎるため、扱えません。")
@@ -888,11 +962,11 @@ def _data_uri_part(uri: str, sink: Sink, label: str, show: bool, depth: int) -> 
         if not sink.writing:
             return uri
         stripped = strip_image_info("", data)
-        if stripped == data:
-            return uri
-        sink.note(IMAGE_INFO_NOTE)
+        if stripped != data:
+            sink.note(IMAGE_INFO_NOTE)
         return make_data_uri(media, stripped, b64)
-    return uri
+    raise OfficeError("図（SVG）の中に、中を確かめられない形のデータが埋め込まれています。"
+                      "図を貼り付け直してから選んでください。")
 
 
 def _common_attrs(root, sink: Sink, label: str) -> None:
@@ -1752,7 +1826,12 @@ def image_info_bytes(data: bytes) -> bytes | None:
     return None
 
 
-_DATA_URI = re.compile(r"data:([^,;]*)((?:;[^,;]*)*),(.*)", re.S)
+_DATA_URI = re.compile(r"data:([^,;]*)((?:;[^,;]*)*),(.*)", re.S | re.I)
+
+
+def is_data_uri(value: str) -> bool:
+    """data: で始まる埋め込み（DATA: や前の空白も）。"""
+    return value.lstrip()[:5].lower() == "data:"
 
 
 def data_uri(uri: str) -> tuple[str, bytes, bool] | None:
@@ -1875,6 +1954,7 @@ def _ooxml(pkg: Package, sink: Sink, depth: int = 0) -> None:
                 if typ == "attachedTemplate":
                     r.getparent().remove(r)
             _generic_text(root, sink, "文書の設定", show=False)
+        sink.hidden_styles = _hidden_styles(pkg, [main] + pkg.related(main, "glossaryDocument"), sink)
         word_parts = [main]
         for typ in ("header", "footer", "footnotes", "endnotes", "glossaryDocument"):
             word_parts += pkg.related(main, typ)
@@ -2001,7 +2081,9 @@ class _Checker:
                 continue  # 属性の値（色・長さ・番号など）は番号の形では調べない
             self.add(where, word)
         if patterns:
-            for s, e, _sym in self.numbers.runs(text):
+            # 数字だけの値（図の位置など）は、置き換えと同じく先頭の0が消えた短い番号とは比べない
+            short = not _NUMBERISH.fullmatch(text)
+            for s, e, _sym in self.numbers.runs(text, short_values=short):
                 self.add(where, text[s:e])
 
     def check_long_numbers(self, where: str, text: str | None) -> None:
@@ -2017,8 +2099,11 @@ class _Checker:
         if self.numbers.value(text):
             self.add(where, (text or "").strip())
 
-    def check_bytes(self, where: str, data: bytes) -> None:
+    def check_bytes(self, where: str, data: bytes, skip_ascii: bool = False) -> None:
+        """skip_ascii：ASCIIの字だけになる形（UTF-16の「田村」= 0uQg など）は見ない（ふつうの英数字とぶつかるため）。"""
         for b, real in self.byte_keys:
+            if skip_ascii and b.isascii():
+                continue
             if b in data:
                 self.add(where, real)
 
@@ -2141,9 +2226,9 @@ def _check_xml(root, ch: _Checker, label: str, prefix: str, depth: int = 0) -> N
         attr_label = (f"{prefix}スタイル名" if local(el.tag) in _W_STYLE_REFS or label.endswith("スタイル")
                       else label)
         for a, v in el.attrib.items():
-            if v.startswith("data:"):
+            if is_data_uri(v):
+                # 頭の部分（data:image/png;name=… など）も含めて文字として調べ、中身もほどいて調べる
                 _check_data_uri(v, ch, label, prefix, depth)
-                continue
             ch.check(attr_label, v, patterns=False)
             ch.check_long_numbers(attr_label, v)
             if "%" in v:
@@ -2172,12 +2257,12 @@ def _check_data_uri(uri: str, ch: _Checker, label: str, prefix: str, depth: int)
         _check_xml(root, ch, f"{prefix}図（SVG）の中の図", prefix, depth + 1)
     elif media.startswith("image/"):
         info = image_info_bytes(data)
-        if info is None and media not in ("image/bmp", "image/x-icon"):
-            info = data
+        if info is None:
+            info = data  # 情報の場所を分けられない形（BMP・TIFF など）は全体を調べる
         if info:
             ch.check_bytes(f"{prefix}図（SVG）の中の画像", info)
     else:
-        ch.check(label, data.decode("utf-8", errors="replace"))
+        ch.add(label, "（中を確かめられない形のデータが埋め込まれています）")
 
 
 def find_leftovers(kind: str, data: bytes, table: ReplacementTable,
@@ -2195,7 +2280,12 @@ def find_leftovers(kind: str, data: bytes, table: ReplacementTable,
             ch.check(where, body)
         if not ch.found:
             # 文字コードを読み違えていても見落とさないよう、バイトのままでも見る
-            ch.check_bytes("ファイルの中（文字コードを変えて）", data)
+            ch.check_bytes("ファイルの中（文字コードを変えて）", data, skip_ascii=True)
+            # ASCIIの字だけに見えるUTF-16（字が全部ふつうの日本語の字になるとき）も、その読み方で見る
+            wide = _wide_without_ascii(data)
+            if wide is not None and wide[1] != _enc:
+                for where, body in text_units(wide[0], kind):
+                    ch.check(f"{where}（文字コードを変えて）", body)
         return ch.found
     _check_package(Package(data), ch, 0)
     sink = Sink()
