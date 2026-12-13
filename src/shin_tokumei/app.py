@@ -12,6 +12,10 @@ from .core.settings import SettingsStore
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .core import offline
+
+    offline.enforce()  # 何より先に、ネットへの接続を止める
+
     from PyQt6.QtWidgets import QApplication
 
     from .ui import messages

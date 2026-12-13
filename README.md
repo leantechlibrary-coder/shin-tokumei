@@ -6,7 +6,7 @@
 - PCの中だけで動き、ネットに接続しない。
 - 置換表（実名と記号の対応表）はWindowsの暗号化（DPAPI）で保存し、本人のWindowsアカウントでしか開けない。
 
-いまは置換表と最初の画面の土台まで。3つの機能の中身はこれから作る。
+いまは置換表・最初の画面・PDFの匿名化まで。Word・Excel・その他と、AIの文章を戻す機能はこれから作る。
 
 ## 動かし方（開発）
 
@@ -15,6 +15,7 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install --require-hashes -r requirements.txt -r requirements-dev.txt
 pip install -e . --no-deps
+python scripts/fetch_models.py   # OCRのモデルを models\onnx\ に入れる（開発・ビルドのときだけネットを使う）
 python -m shin_tokumei
 pytest
 ```

@@ -1,0 +1,112 @@
+from shin_tokumei.core.detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, key_of, lev1, names_in_filename
+from shin_tokumei.core.table import ReplacementTable
+
+
+def table_with(splitter, *names):
+    t = ReplacementTable("事件", [])
+    for n in names:
+        t.add_person(n, splitter)
+    return t
+
+
+def statuses(hits):
+    return [(h.status, h.text) for h in hits]
+
+
+def test_key_normalizes_width_and_spaces():
+    assert key_of("山田　太郎") == "山田太郎"
+    assert key_of("０３－１２３４") == "03-1234"
+
+
+def test_lev1():
+    assert lev1("山田太郎", "山田次郎") == 1
+    assert lev1("山田太郎", "山田太郎") == 0
+    assert lev1("山田太郎", "田中一郎") == 2
+    assert lev1("abcdef", "abcxdef") == 1
+
+
+def test_table_words_found_across_spaces_and_lines(splitter):
+    t = table_with(splitter, "山田 太郎")
+    hits = Detector(t).detect("原告　山田\n太郎は")
+    assert [(h.status, h.symbol) for h in hits] == [(TABLE, "氏A名A")]
+    assert hits[0].text == "山田\n太郎"
+
+
+def test_longest_first_and_parts(splitter):
+    t = table_with(splitter, "山田 太郎")
+    hits = Detector(t).detect("山田太郎と山田と太郎")
+    assert [h.symbol for h in hits] == ["氏A名A", "氏A", "名A"]
+
+
+def test_fuzzy_is_not_automatic(splitter):
+    t = table_with(splitter, "山田 太郎")
+    hits = Detector(t).detect("被告は山田次郎である")
+    assert statuses(hits) == [(FUZZY, "山田次郎")]
+    assert key_of(hits[0].base) == "山田太郎" and hits[0].symbol == "氏A名A"
+
+
+def test_fuzzy_ignores_particles_and_short_words(splitter):
+    t = table_with(splitter, "山田 太郎")
+    assert all(h.status != FUZZY for h in Detector(t).detect("山田と太郎。山田太。"))
+    t2 = table_with(splitter, "高橋 茂")  # 3文字は1文字違いを拾わない
+    assert all(h.status != FUZZY for h in Detector(t2).detect("高橋繁"))
+
+
+def test_one_char_word_needs_context(splitter):
+    t = ReplacementTable("事件", [])
+    t.add_entry("林", "氏")
+    hits = Detector(t).detect("森林の林。林さんに会った。")
+    assert statuses(hits) == [(TABLE, "林")]
+    assert hits[0].start == 5
+
+
+def test_numbers_do_not_match_inside_longer_numbers():
+    t = ReplacementTable("事件", [])
+    t.add_entry("1234567", "口座番号")
+    assert Detector(t).detect("番号91234567") == []
+    assert len(Detector(t).detect("番号 1234567 です")) == 1
+
+
+def test_patterns():
+    hits = Detector(ReplacementTable("事件", [])).detect(
+        "電話０３－１２３４－５６７８、〒100-0001 東京、a.b@example.co.jp、令和5年（ワ）第1234号、品川 300 あ 12-34")
+    kinds = {(h.kind, h.status) for h in hits if h.status == PATTERN}
+    assert kinds == {("電話番号", PATTERN), ("郵便番号", PATTERN), ("メール", PATTERN), ("事件番号", PATTERN),
+                     ("車の登録番号", PATTERN)}
+
+
+def test_dates_are_not_phone_numbers():
+    assert Detector(ReplacementTable("事件", [])).detect("2023-12-13に提出") == []
+
+
+def test_candidates():
+    hits = Detector(ReplacementTable("事件", [])).detect(
+        "原告山田太郎は、東京都千代田区丸の内一丁目1番1号に住む。高橋さんの口座番号 1234567。"
+        "昭和55年1月2日生。株式会社ヤマダ商事。原告主張の通り。皆さん。")
+    found = {(h.kind, h.text) for h in hits if h.status == CANDIDATE}
+    assert ("氏名", "山田太郎") in found
+    assert ("氏名", "高橋") in found
+    assert ("住所", "東京都千代田区丸の内一丁目1番1号") in found
+    assert ("口座番号", "1234567") in found
+    assert ("生年月日", "昭和55年1月2日") in found
+    assert ("会社", "株式会社ヤマダ商事") in found
+    assert not any(t in ("主張", "皆") for _, t in found)
+
+
+def test_rejected_candidates_and_symbols_are_skipped(splitter):
+    det = Detector(ReplacementTable("事件", []), rejected={key_of("高橋")})
+    assert all(h.text != "高橋" for h in det.detect("高橋さんが来た"))
+    t = table_with(splitter, "山田 太郎")
+    assert Detector(t).detect("【氏A名A】は") == []
+
+
+def test_candidate_full_name_wins_over_surname_entry(splitter):
+    t = ReplacementTable("事件", [])
+    t.add_entry("山田", "氏")
+    hits = Detector(t).detect("原告山田花子は")
+    assert statuses(hits) == [(CANDIDATE, "山田花子")]
+
+
+def test_names_in_filename():
+    assert names_in_filename("山田太郎_訴状") == ["山田太郎"]
+    assert names_in_filename("20231201_準備書面(1)") == []

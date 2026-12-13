@@ -1,0 +1,515 @@
+"""文の中から隠す場所を見つける。PDFも、Word・Excel・その他も同じ仕組みを使う。
+
+見つける順番（先に見つけたものが優先。重なったら後のものは捨てる）:
+1. 置換表の語（長い語から）。table
+2. 置換表の4文字以上の語と1文字だけ違う語（OCRの読み違いかもしれない）。fuzzy。自動では隠さない。
+3. 決まった形の番号（電話番号・メール・事件番号・車の登録番号・郵便番号）。pattern
+4. 表にない語の推定（人名・住所・会社・口座番号・生年月日）。candidate。○を押すと置換表に入る。
+
+比べるときは、文字ごとにNFKCで正規化し、空白・改行を詰めて比べる（「山田 太郎」も「山田太郎」として見つかる）。
+見つけた場所は、元の文字列の位置（start, end）で返す。
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+from .table import KIND_FIXED, KIND_MEI, KIND_PERSON, KIND_SEI, ReplacementTable
+
+TABLE = "table"
+FUZZY = "fuzzy"
+PATTERN = "pattern"
+CANDIDATE = "candidate"
+
+FUZZY_MIN_LEN = 4  # 1文字違い（置き換わり）を拾う長さ
+FUZZY_INDEL_MIN_LEN = 6  # 1文字多い・少ないも拾う長さ（短い語で拾うと「山田と太郎」まで拾ってしまう）
+
+_DASHES = dict.fromkeys(map(ord, "‐‑‒–—―−﹣"), "-")
+
+
+def norm_char(ch: str) -> str:
+    return unicodedata.normalize("NFKC", ch).translate(_DASHES)
+
+
+def key_of(text: str) -> str:
+    """比べるときの形（正規化して空白を除いたもの）。"""
+    return "".join(c for ch in text for c in norm_char(ch) if not c.isspace())
+
+
+@dataclass
+class Hit:
+    start: int  # 元の文字列での位置
+    end: int  # （end は含まない）
+    text: str  # 元の文字列のその部分
+    kind: str
+    status: str
+    symbol: str | None = None  # table/fuzzy のときの記号
+    base: str | None = None  # fuzzy のとき、似ている置換表の語
+    reason: str = ""  # candidate のとき、見つけた理由
+
+    @property
+    def key(self) -> str:
+        return key_of(self.text)
+
+
+class NormText:
+    """正規化した文字列と、元の位置への対応。"""
+
+    def __init__(self, text: str):
+        self.text = text
+        norm: list[str] = []
+        nmap: list[int] = []  # 正規化した文字 → 元の位置
+        for i, ch in enumerate(text):
+            for c in norm_char(ch):
+                norm.append(c)
+                nmap.append(i)
+        self.norm = "".join(norm)
+        self.nmap = nmap
+        compact: list[str] = []
+        c2n: list[int] = []  # 詰めた文字 → 正規化した位置
+        n2c: list[int] = []  # 正規化した位置 → 詰めた位置（空白は -1）
+        for n, c in enumerate(self.norm):
+            if c.isspace():
+                n2c.append(-1)
+                continue
+            n2c.append(len(compact))
+            compact.append(c)
+            c2n.append(n)
+        self.compact = "".join(compact)
+        self.c2n = c2n
+        self.n2c = n2c
+
+    def span_from_compact(self, i: int, j: int) -> tuple[int, int]:
+        """詰めた位置 [i, j) → 元の位置 [start, end)。"""
+        return self.nmap[self.c2n[i]], self.nmap[self.c2n[j - 1]] + 1
+
+    def span_from_norm(self, a: int, b: int) -> tuple[int, int]:
+        return self.nmap[a], self.nmap[b - 1] + 1
+
+    def compact_range(self, a: int, b: int) -> list[int]:
+        """正規化した位置 [a, b) に入る、詰めた位置の一覧。"""
+        return [self.n2c[n] for n in range(a, b) if self.n2c[n] >= 0]
+
+
+# --- 1文字の語・前後の語 ---
+
+CONTEXT_WORDS = (
+    "原告", "被告", "申立人", "相手方", "債権者", "債務者", "被告人", "控訴人", "被控訴人", "上告人",
+    "被上告人", "抗告人", "相手方", "参加人", "請求人", "被請求人", "申請人", "利害関係人", "証人",
+    "代理人", "弁護士", "司法書士", "被相続人", "相続人", "亡", "故", "氏名", "名前", "妻", "夫",
+    "長男", "長女", "次男", "次女", "三男", "三女", "父", "母", "代表者", "代表取締役", "取締役",
+    "被害者", "加害者", "依頼者", "相談者", "本人", "契約者", "賃借人", "賃貸人", "借主", "貸主",
+)
+HONORIFICS = ("さん", "様", "氏", "君", "ちゃん", "先生", "弁護士")
+_CONTEXT_SORTED = sorted(set(CONTEXT_WORDS), key=len, reverse=True)
+
+
+def _has_context(compact: str, i: int, j: int) -> bool:
+    before = compact[max(0, i - 6):i]
+    after = compact[j:j + 3]
+    return any(before.endswith(w) for w in _CONTEXT_SORTED) or any(after.startswith(h) for h in HONORIFICS)
+
+
+def _is_alnum_ascii(c: str) -> bool:
+    return c.isascii() and c.isalnum()
+
+
+def _boundary_ok(nt: NormText, i: int, j: int) -> bool:
+    """英数字の語は、前後が英数字に続いていないときだけ一致とする（123 が 91234 に入っていても拾わない）。"""
+    first, last = nt.compact[i], nt.compact[j - 1]
+    n0, n1 = nt.c2n[i], nt.c2n[j - 1]
+    if _is_alnum_ascii(first) and n0 > 0 and _is_alnum_ascii(nt.norm[n0 - 1]):
+        return False
+    if _is_alnum_ascii(last) and n1 + 1 < len(nt.norm) and _is_alnum_ascii(nt.norm[n1 + 1]):
+        return False
+    return True
+
+
+def _within_symbol(compact: str, i: int, j: int) -> bool:
+    """【…】の中（すでに記号になっている部分）か。"""
+    open_ = compact.rfind("【", 0, i + 1)
+    if open_ < 0:
+        return False
+    close = compact.find("】", open_)
+    return close >= j - 1 and close - open_ <= 20
+
+
+# --- 1文字違い ---
+
+def lev1(a: str, b: str) -> int:
+    """編集距離。2以上は 2 として返す（速くするため）。"""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return 2
+    if la == lb:
+        return 1 if sum(x != y for x, y in zip(a, b)) == 1 else 2
+    if la > lb:
+        a, b, la, lb = b, a, lb, la
+    # b が1文字長い
+    i = 0
+    while i < la and a[i] == b[i]:
+        i += 1
+    return 1 if a[i:] == b[i + 1:] else 2
+
+
+def _indel_ok(w: str, k: str) -> bool:
+    """1文字多い・少ないとき、その1文字がひらがなや記号でないこと（「山田と太郎」を拾わない）。"""
+    long_, short = (w, k) if len(w) > len(k) else (k, w)
+    i = 0
+    while i < len(short) and long_[i] == short[i]:
+        i += 1
+    c = long_[i]
+    return not ("\u3041" <= c <= "\u309f" or unicodedata.category(c).startswith("P"))
+
+
+def _mostly_digits(k: str) -> bool:
+    """番号らしい語（1文字多い・少ないは別の番号とみる）。"""
+    return sum(c.isdigit() for c in k) * 2 >= len(k)
+
+
+def _find_all(s: str, sub: str):
+    i = s.find(sub)
+    while i >= 0:
+        yield i
+        i = s.find(sub, i + 1)
+
+
+# --- 決まった形の番号 ---
+
+_D = r"[-ー]"
+PATTERNS: list[tuple[str, re.Pattern]] = [
+    ("メール", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
+    ("電話番号", re.compile(
+        r"(?<![\d-])(?:\+81[- ]?|0)\d{1,4}(?:[- ()ー]{1,2}\d{1,4}){1,2}(?![\d-])|(?<![\d-])0\d{9,10}(?![\d-])")),
+    ("事件番号", re.compile(
+        r"(?:(?:令和|平成|昭和)\s*(?:元|\d{1,2})|\d{4})\s*年\s*\(\s*[^\s()]{1,6}\s*\)\s*第?\s*\d{1,6}\s*号")),
+    ("車の登録番号", re.compile(
+        r"[一-鿿]{1,4}\s?\d{2,3}\s?[ぁ-ん]\s?(?:\d{1,2}" + _D + r"\d{2}|[・.]{1,3}\d{1,3}|\d{4})(?!\d)")),
+    ("郵便番号", re.compile(r"(?<=〒)\s*\d{3}" + _D + r"?\d{4}(?!\d)|(?<![\d-])\d{3}" + _D + r"\d{4}(?![\d-])")),
+]
+
+
+def _phone_ok(s: str) -> bool:
+    digits = re.sub(r"\D", "", s)
+    if s.startswith("+81"):
+        return 11 <= len(digits) <= 12
+    return 10 <= len(digits) <= 11
+
+
+# --- 推定 ---
+
+PREFS = (
+    "北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県", "茨城県", "栃木県", "群馬県",
+    "埼玉県", "千葉県", "東京都", "神奈川県", "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県",
+    "岐阜県", "静岡県", "愛知県", "三重県", "滋賀県", "京都府", "大阪府", "兵庫県", "奈良県", "和歌山県",
+    "鳥取県", "島根県", "岡山県", "広島県", "山口県", "徳島県", "香川県", "愛媛県", "高知県", "福岡県",
+    "佐賀県", "長崎県", "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県",
+)
+_ADDR_CH = r"[一-鿿々〇ヶケがのァ-ヶー0-9\-]"
+RE_ADDR_PREF = re.compile("(?:" + "|".join(PREFS) + ")" + _ADDR_CH + "{2,40}")
+RE_ADDR_CITY = re.compile(
+    r"(?<![一-鿿々])[一-鿿々ヶ]{2,5}[市区町村郡][一-鿿々ヶケがの]{0,12}"
+    r"\d+(?:-\d+){0,3}(?:番地?\d*号?|号)?")
+_ADDR_LEAD = ("住所", "所在地", "本店", "住居", "居所", "現住所", "本籍", "勤務先")
+
+RE_ACCOUNT = re.compile(r"(?:口座番号|普通預金|当座預金|普通|当座)\s*[:：]?\s*(?:No\.?|番号)?\s*(\d{6,8})(?!\d)")
+_DATE = (r"(?:(?:明治|大正|昭和|平成|令和)\s*(?:元|\d{1,2})|\d{4})\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日"
+         r"|\d{4}[/.\-]\d{1,2}[/.\-]\d{1,2}")
+RE_BIRTH_AFTER = re.compile(r"(" + _DATE + r")\s*生")
+RE_BIRTH_HEAD = re.compile(r"(?:生年月日|誕生日)\s*[:：]?\s*(" + _DATE + r")")
+
+_LEGAL = r"(?:株式会社|有限会社|合同会社|合名会社|合資会社|一般社団法人|一般財団法人|公益社団法人|公益財団法人|" \
+         r"医療法人社団|医療法人|社会福祉法人|学校法人|宗教法人|特定非営利活動法人|NPO法人|\(株\)|\(有\)|\(同\))"
+_CO_NAME = r"[一-鿿々ヶァ-ヶーA-Za-z0-9&・]{1,20}"
+RE_CO_PRE = re.compile(_LEGAL + r"\s?" + _CO_NAME)
+RE_CO_POST = re.compile(_CO_NAME + r"\s?" + _LEGAL)
+_CO_STOP = ("当該", "同", "本件", "上記", "前記", "各", "当", "被告", "原告", "申立人", "相手方", "債務者", "債権者")
+
+_KANJI_NAME = r"[一-鿿々〆ヶ]"
+_AFTER_NAME = r"(?=[はがのをにへともや、。,.)」』\]】]|さん|様|氏|君|及び|並びに|ら|外|ほか|等|代理人|$)"
+RE_NAME_CONTEXT = re.compile(
+    "(?:" + "|".join(map(re.escape, _CONTEXT_SORTED)) + r")[:：]?(" + _KANJI_NAME + r"{2,6}|[ァ-ヶー]{2,12})" + _AFTER_NAME)
+RE_NAME_HONOR = re.compile(r"(?<![一-鿿々])(" + _KANJI_NAME + r"{2,6}|[ァ-ヶー]{2,12})(?:さん|様|氏|君|ちゃん)")
+_NAME_STOP = {
+    "会社", "本人", "自身", "代理人", "代理", "弁護士", "訴訟", "両名", "本件", "同人", "各位", "補助", "参加",
+    "主張", "側", "代表", "代表者", "取締役", "社長", "全員", "皆", "お客", "患者", "担当", "担当者", "依頼者",
+    "相談者", "管理人", "相手方", "原告", "被告", "申立人", "債務者", "債権者", "証人", "被告人",
+}
+
+
+def _sudachi():
+    try:
+        from .namesplit import _tokenizer
+
+        return _tokenizer()
+    except Exception:
+        return None
+
+
+def _looks_like_name(word: str, tok) -> bool:
+    """推定した語が人名らしいか。ふつうの名詞だけでできていれば人名ではないとみる。"""
+    if word in _NAME_STOP or any(word.startswith(s) for s in ("株式", "有限", "合同", "本件", "訴訟", "代理")):
+        return False
+    if tok is None:
+        return True
+    ms = list(tok.tokenize(word))
+    for m in ms:
+        pos = m.part_of_speech()
+        if pos[1] == "固有名詞" or m.is_oov():
+            return True
+    return False
+
+
+@dataclass
+class _Found:
+    a: int  # 詰めた位置
+    b: int
+    kind: str
+    status: str
+    symbol: str | None = None
+    base: str | None = None
+    reason: str = ""
+
+
+@dataclass
+class Detector:
+    """置換表と、×にした語の一覧を持って文を調べる。"""
+
+    table: ReplacementTable
+    rejected: set[str] = field(default_factory=set)  # ×にした語（比べる形）
+    extra_names: list[str] = field(default_factory=list)  # ファイル名などから推定した名前
+    use_fuzzy: bool = True
+
+    def _table_keys(self):
+        seen: dict[str, tuple[str, str, str]] = {}
+        for e in self.table.entries:
+            k = key_of(e.real)
+            if k and k not in seen:
+                seen[k] = (e.symbol, e.kind, e.real)
+        return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+    def detect(self, text: str) -> list[Hit]:
+        nt = NormText(text)
+        cs = nt.compact
+        claimed = [False] * len(cs)
+        found: list[_Found] = []
+
+        def free(a: int, b: int) -> bool:
+            return not any(claimed[a:b])
+
+        def claim(f: _Found):
+            for k in range(f.a, f.b):
+                claimed[k] = True
+            found.append(f)
+
+        keys = self._table_keys()
+        table_keys = {k for k, _ in keys}
+
+        # 1・2. 置換表の語と1文字違い。長い語から順に、同じ長さの語の完全一致 → 1文字違いの順に探す
+        #（「山田」だけの行より先に「山田太郎」と1文字違いの「山田次郎」を見る）
+        by_len: dict[int, list] = {}
+        for k, v in keys:
+            by_len.setdefault(len(k), []).append((k, v))
+        for L in sorted(by_len, reverse=True):
+            group = by_len[L]
+            for k, (symbol, kind, _real) in group:
+                for i in _find_all(cs, k):
+                    j = i + L
+                    if not free(i, j) or not _boundary_ok(nt, i, j) or _within_symbol(cs, i, j):
+                        continue
+                    if L == 1 and not _has_context(cs, i, j):
+                        continue  # 1文字の語は「林さん」「原告林」のような形のときだけ
+                    claim(_Found(i, j, kind, TABLE, symbol))
+            if not self.use_fuzzy or L < FUZZY_MIN_LEN:
+                continue
+            for k, (symbol, kind, real) in group:
+                if kind == KIND_FIXED:
+                    continue
+                h = L // 2
+                wins: set[tuple[int, int]] = set()
+                for p in _find_all(cs, k[:h]):
+                    for n in (L, L - 1, L + 1):
+                        wins.add((p, p + n))
+                for q in _find_all(cs, k[h:]):
+                    e = q + L - h
+                    for n in (L, L - 1, L + 1):
+                        wins.add((e - n, e))
+                for i, j in sorted(wins, key=lambda w: (abs((w[1] - w[0]) - L), w[0])):
+                    if i < 0 or j > len(cs) or not free(i, j):
+                        continue
+                    w = cs[i:j]
+                    if "【" in w or "】" in w or w in table_keys or w in self.rejected:
+                        continue
+                    if any(unicodedata.category(c)[0] in "PZS" for c in w if c not in k):
+                        continue  # 句読点・記号との違いは読み違いとみない
+                    if len(w) != L and (L < FUZZY_INDEL_MIN_LEN or not _indel_ok(w, k) or _mostly_digits(k)):
+                        continue
+                    if lev1(w, k) == 1 and _boundary_ok(nt, i, j):
+                        claim(_Found(i, j, kind, FUZZY, symbol, real))
+
+        # 3. 決まった形の番号
+        for kind, rx in PATTERNS:
+            for m in rx.finditer(nt.norm):
+                a, b = m.start(), m.end()
+                while a < b and nt.norm[a].isspace():
+                    a += 1
+                cr = nt.compact_range(a, b)
+                if not cr:
+                    continue
+                ci, cj = cr[0], cr[-1] + 1
+                if kind == "電話番号" and not _phone_ok(cs[ci:cj]):
+                    continue
+                if cs[ci:cj] in self.rejected or not free(ci, cj):
+                    continue
+                claim(_Found(ci, cj, kind, PATTERN))
+
+        # 4. 推定
+        for f in self._candidates(nt):
+            w = cs[f.a:f.b]
+            if w in self.rejected or w in table_keys or len(w) < 2:
+                continue
+            over = [g for g in found if g.a < f.b and f.a < g.b]
+            if not over:
+                claim(f)
+                continue
+            # 「山田」だけが表にあって「山田太郎」を推定したときは、推定のほうを出す
+            if all(g.status == TABLE and g.kind in (KIND_SEI, KIND_MEI, KIND_PERSON) and f.a <= g.a and g.b <= f.b
+                   for g in over) and f.kind == KIND_PERSON:
+                for g in over:
+                    found.remove(g)
+                    for k in range(g.a, g.b):
+                        claimed[k] = False
+                claim(f)
+
+        hits = []
+        for f in sorted(found, key=lambda f: f.a):
+            s, e = nt.span_from_compact(f.a, f.b)
+            hits.append(Hit(s, e, text[s:e], f.kind, f.status, f.symbol, f.base, f.reason))
+        return hits
+
+    # --- 推定 ---
+
+    def _candidates(self, nt: NormText) -> list[_Found]:
+        out: list[_Found] = []
+        cs = nt.compact
+        tok = _sudachi()
+
+        def add_norm(a: int, b: int, kind: str, reason: str):
+            cr = nt.compact_range(a, b)
+            if cr:
+                out.append(_Found(cr[0], cr[-1] + 1, kind, CANDIDATE, reason=reason))
+
+        # 人名（前後の語）。詰めた文字列で探す
+        for m in RE_NAME_CONTEXT.finditer(cs):
+            w = m.group(1)
+            if _looks_like_name(w, tok):
+                out.append(_Found(m.start(1), m.end(1), KIND_PERSON, CANDIDATE, reason="前後の語から"))
+        for m in RE_NAME_HONOR.finditer(cs):
+            w, a = m.group(1), m.start(1)
+            for cw in _CONTEXT_SORTED:
+                if w.startswith(cw) and len(w) - len(cw) >= 2:
+                    w, a = w[len(cw):], a + len(cw)
+                    break
+            if len(w) >= 2 and _looks_like_name(w, tok):
+                out.append(_Found(a, a + len(w), KIND_PERSON, CANDIDATE, reason="敬称から"))
+        # 人名（辞書）
+        if tok is not None:
+            out.extend(self._dictionary_names(cs, tok))
+        # ファイル名などから推定した名前
+        for name in self.extra_names:
+            k = key_of(name)
+            if len(k) >= 2:
+                for i in _find_all(cs, k):
+                    out.append(_Found(i, i + len(k), KIND_PERSON, CANDIDATE, reason="ファイル名から"))
+
+        # 住所
+        for m in RE_ADDR_PREF.finditer(nt.norm):
+            s = m.group(0).rstrip("のが-")
+            if re.search(r"[市区町村郡]", s[2:]):
+                add_norm(m.start(), m.start() + len(s), "住所", "都道府県の書き方から")
+        for m in RE_ADDR_CITY.finditer(nt.norm):
+            a = m.start()
+            s = m.group(0)
+            for lead in _ADDR_LEAD:
+                if s.startswith(lead):
+                    a += len(lead)
+                    break
+            add_norm(a, m.end(), "住所", "市区町村の書き方から")
+        # 会社
+        for rx in (RE_CO_PRE, RE_CO_POST):
+            for m in rx.finditer(nt.norm):
+                a, s = m.start(), m.group(0)
+                for lead in _CONTEXT_SORTED + list(_CO_STOP):
+                    if s.startswith(lead) and len(s) > len(lead) + 2:
+                        a += len(lead)
+                        s = s[len(lead):]
+                        break
+                name_part = re.sub(_LEGAL, "", s).strip()
+                if len(name_part) >= 1 and name_part not in _CO_STOP:
+                    add_norm(a, m.end(), "会社", "会社の書き方から")
+        # 口座番号
+        for m in RE_ACCOUNT.finditer(nt.norm):
+            add_norm(m.start(1), m.end(1), "口座番号", "「口座番号」「普通」「当座」の後ろの数字")
+        # 生年月日
+        for rx in (RE_BIRTH_AFTER, RE_BIRTH_HEAD):
+            for m in rx.finditer(nt.norm):
+                add_norm(m.start(1), m.end(1), "生年月日", "「生」や見出しの付いた日付")
+
+        # 重なった推定は長いほうを残す
+        out.sort(key=lambda f: (-(f.b - f.a), f.a))
+        kept: list[_Found] = []
+        for f in out:
+            if all(f.b <= g.a or g.b <= f.a for g in kept):
+                kept.append(f)
+        return kept
+
+    def _dictionary_names(self, cs: str, tok) -> list[_Found]:
+        out: list[_Found] = []
+        pos_line = 0
+        for line in re.split(r"(【[^】]*】)", cs):
+            if line.startswith("【"):
+                pos_line += len(line)
+                continue
+            ms = list(tok.tokenize(line)) if line else []
+            k = 0
+            while k < len(ms):
+                pos = ms[k].part_of_speech()
+                if pos[1] == "固有名詞" and pos[2] == "人名":
+                    run = [ms[k]]
+                    while k + 1 < len(ms) and ms[k + 1].part_of_speech()[2] == "人名":
+                        k += 1
+                        run.append(ms[k])
+                    a, b = run[0].begin(), run[-1].end()
+                    kinds = [m.part_of_speech()[3] for m in run]
+                    if "姓" in kinds and "名" in kinds:
+                        out.append(_Found(pos_line + a, pos_line + b, KIND_PERSON, CANDIDATE, reason="辞書から"))
+                    elif b - a >= 2 and _has_context(line, a, b):
+                        out.append(_Found(pos_line + a, pos_line + b, KIND_PERSON, CANDIDATE, reason="辞書と前後の語から"))
+                k += 1
+            pos_line += len(line)
+        return out
+
+
+def names_in_filename(stem: str) -> list[str]:
+    """ファイル名から人名らしい語を推定する（「山田太郎_訴状」→ ["山田太郎"]）。"""
+    tok = _sudachi()
+    names: list[str] = []
+    for part in re.split(r"[_\-\s　()（）・,、.\[\]【】]+", unicodedata.normalize("NFKC", stem)):
+        if len(part) < 2 or tok is None:
+            continue
+        ms = list(tok.tokenize(part))
+        run: list = []
+        for m in ms + [None]:
+            if m is not None and m.part_of_speech()[1] == "固有名詞" and m.part_of_speech()[2] == "人名":
+                run.append(m)
+                continue
+            if run:
+                w = "".join(x.surface() for x in run)
+                if len(w) >= 2 and w not in names:
+                    names.append(w)
+                run = []
+    return names

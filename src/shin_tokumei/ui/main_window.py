@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
 from .. import __version__
 from ..context import AppContext
 from ..core import applog
+from ..core.paths import is_inside_anonymized
 from . import messages
 from .settings_dialog import SettingsDialog
+from .pdf_window import ModeDialog, PdfWindow, default_ocr_factory
 from .table_picker import TablePickerDialog
 
 FEATURE_PDF = "PDFを匿名化"
@@ -22,6 +26,8 @@ class MainWindow(QMainWindow):
     def __init__(self, ctx: AppContext):
         super().__init__()
         self.ctx = ctx
+        self.windows: list = []  # 開いている作業の画面
+        self.ocr_factory = default_ocr_factory
         self.setWindowTitle("シンtokumei")
         self.resize(520, 440)
 
@@ -68,6 +74,16 @@ class MainWindow(QMainWindow):
 
     def start_feature(self, feature: str, default_case_name: str = "") -> None:
         applog.stage(f"feature_start:{_feature_code(feature)}")
+        files: list[Path] = []
+        if feature == FEATURE_PDF:
+            files = [Path(f) for f in messages.open_files(self, "匿名化するPDFを選ぶ（何件でも）", "PDF (*.pdf)")]
+            if not files:
+                return
+            bad = [f for f in files if is_inside_anonymized(f)]
+            if bad:
+                messages.warn(self, feature, "「匿名化済み」フォルダの中のPDFは選べません。元のPDFを選んでください。")
+                return
+            default_case_name = default_case_name or files[0].stem
         picker = TablePickerDialog(self.ctx, feature, default_case_name, self)
         if picker.exec() != picker.DialogCode.Accepted or picker.chosen is None:
             return
@@ -78,9 +94,20 @@ class MainWindow(QMainWindow):
             applog.error("open_for_use", e)
             messages.error(self, "置換表", str(e))
             return
-        self.run_feature(feature, table, path)
+        self.run_feature(feature, table, path, files)
 
-    def run_feature(self, feature: str, table, path) -> None:
+    def run_feature(self, feature: str, table, path, files: list[Path] | None = None) -> None:
+        if feature == FEATURE_PDF and files:
+            mode = ModeDialog(files, self)
+            if mode.exec() != mode.DialogCode.Accepted or mode.mode is None:
+                return
+            win = PdfWindow(self.ctx, table, path, files, fast=(mode.mode == ModeDialog.FAST),
+                            ocr_factory=self.ocr_factory)
+            self.windows.append(win)
+            win.destroyed.connect(lambda _=None, w=win: self.windows.remove(w) if w in self.windows else None)
+            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            win.start()
+            return
         # 3つの機能の中身は次の段階で作る
         messages.info(
             self,

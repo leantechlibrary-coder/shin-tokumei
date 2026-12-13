@@ -23,3 +23,16 @@ def confirm(parent: QWidget | None, title: str, text: str, yes: str = "はい", 
     box.addButton(no, QMessageBox.ButtonRole.RejectRole)
     box.exec()
     return box.clickedButton() is yes_btn
+
+
+def open_files(parent: QWidget | None, title: str, filter_: str, start_dir: str = "") -> list[str]:
+    from PyQt6.QtWidgets import QFileDialog
+
+    files, _ = QFileDialog.getOpenFileNames(parent, title, start_dir, filter_)
+    return files
+
+
+def choose_dir(parent: QWidget | None, title: str, start_dir: str = "") -> str:
+    from PyQt6.QtWidgets import QFileDialog
+
+    return QFileDialog.getExistingDirectory(parent, title, start_dir)

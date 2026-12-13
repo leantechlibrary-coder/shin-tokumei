@@ -21,6 +21,13 @@ jobs:
           python-version: "3.12"
       - name: 部品を入れる（ハッシュで確かめる）
         run: python -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+      - name: OCRのモデルを用意する（版とハッシュは固定。アプリ自身は取りに行かない）
+        uses: actions/cache@v4
+        with:
+          path: models/onnx
+          key: ocr-models-${{ hashFiles('src/shin_tokumei/core/ocr_engine.py') }}
+      - name: OCRのモデルを取ってくる（キャッシュにないときだけ）
+        run: python scripts/fetch_models.py
       - name: テスト
-        run: python -m pytest -q
+        run: python -m pytest -q -rs
     # ビルドしたEXE・MSIXはここに置かない（下書きのReleaseにだけ置く）
