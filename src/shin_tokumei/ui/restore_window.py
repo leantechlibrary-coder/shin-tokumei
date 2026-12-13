@@ -61,16 +61,19 @@ class ResultView(QTextBrowser):
         self.clear_seconds = lambda: 120  # 窓が設定の秒数を読む関数に差し替える
 
     def createMimeDataFromSelection(self):
-        text = self.textCursor().selection().toPlainText()
-        clipboard_guard.guard().watch(text, self.clear_seconds())
-        return clipboard_guard.private_mime(text)
+        # コピーにもドラッグにも使われる。ドラッグはクリップボードを通らないので、ここでは
+        # 見張りを入れ替えない（ボタンでコピーした文の見張りが外れてしまう）。印だけ付ける。
+        return clipboard_guard.private_mime(self.textCursor().selection().toPlainText())
 
     def copy_selection(self) -> None:
         text = self.textCursor().selection().toPlainText()
         if not text:
             return
-        self.copy()  # createMimeDataFromSelection を通る
-        self.copied.emit(QApplication.clipboard().text() == text)
+        self.copy()  # createMimeDataFromSelection を通って、印の付いた文が置かれる
+        ok = QApplication.clipboard().text() == text
+        if ok:
+            clipboard_guard.guard().watch(text, self.clear_seconds())
+        self.copied.emit(ok)
 
     def keyPressEvent(self, e):
         if e.matches(QKeySequence.StandardKey.Copy):

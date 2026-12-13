@@ -229,3 +229,19 @@ def test_clear_now_failure_is_told(win, monkeypatch, warned):
     assert warned == [cg.CLEAR_FAILED]
     monkeypatch.undo()
     cg.guard().clear_now()
+
+
+def test_drag_start_does_not_drop_the_watch(qtbot, win, ctx):
+    """ボタンでコピーしたあとに右の欄でドラッグを始めても（やめても）、コピーした文は時間で消える。"""
+    ctx.settings.clipboard_clear_seconds = 1
+    win.input.setPlainText("【氏A名A】の陳述")
+    win.copy()
+    cur = win.view.textCursor()
+    cur.setPosition(0)
+    cur.setPosition(4, cur.MoveMode.KeepAnchor)  # 一部だけを選んでドラッグを始める
+    win.view.setTextCursor(cur)
+    mime = win.view.createMimeDataFromSelection()  # ドラッグを始めたときに呼ばれる
+    assert _flags(mime)[0] == b"\x00\x00\x00\x00"
+    cb = QGuiApplication.clipboard()
+    assert cb.text() == "山田太郎の陳述"
+    qtbot.waitUntil(lambda: cb.text() == "", timeout=3000)
