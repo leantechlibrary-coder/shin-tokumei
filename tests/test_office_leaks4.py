@@ -243,3 +243,12 @@ def test_style_chain_loop_does_not_hang():
     src = docx(P(f"原告 {NAME}"), extra_rels=[("rIdSt", "styles", "styles.xml")],
                extra_parts={"word/styles.xml": styles})
     check_both("docx", src, secrets=["山田"])
+
+
+@pytest.mark.parametrize("head", ["data:image/svg+xml ;base64,", "data: image/svg+xml;base64,",
+                                  " DATA: image/svg+xml ;base64,"])
+def test_nested_svg_with_spaces_around_the_type(head):
+    nested = f'<svg {SVG}><text>{NAME}</text><desc>{PHONE}</desc></svg>'
+    uri = head + base64.b64encode(nested.encode()).decode()
+    src = svg_docx(f'<svg {SVG}><image href="{uri}"/></svg>')
+    check_both("docx", src)

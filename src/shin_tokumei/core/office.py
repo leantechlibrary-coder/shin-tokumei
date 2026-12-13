@@ -1836,7 +1836,7 @@ def image_info_bytes(data: bytes) -> bytes | None:
 _DATA_URI = re.compile(r"data:([^,;]*)((?:;[^,;]*)*),(.*)", re.S | re.I)
 
 
-_DATA_URI_HEAD = re.compile(r"\s*data:(?:[a-z0-9.+\-]+/[a-z0-9.+\-]+)?(?:;[^,;]*)*,", re.I)
+_DATA_URI_HEAD = re.compile(r"\s*data:\s*(?:[a-z0-9.+\-]+/[a-z0-9.+\-]+)?\s*(?:;[^,;]*)*,", re.I)
 
 
 def is_data_uri(value: str) -> bool:
