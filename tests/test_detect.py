@@ -125,3 +125,14 @@ def test_export_detector_keeps_table_surname_under_candidate():
     t.add_entry("林", "氏")
     assert [(h.status, h.text) for h in Detector(t).detect("原告林花子は")] == [(CANDIDATE, "林花子")]
     assert [(h.status, h.text) for h in Detector(t, use_candidates=False).detect("原告林花子は")] == [(TABLE, "林")]
+
+
+def test_dictionary_names_split_two_people_but_keep_given_names_whole():
+    """名の次に姓が来たら別の人。千里・千秋・和泉など、姓にもありそうな名は切らない（本物の辞書で）。"""
+    det = Detector(ReplacementTable("事件", []))
+    for given in ("千里", "千秋", "和泉", "真弓", "大和", "小百合", "千代子"):
+        name = "高橋" + given
+        cands = [h.text for h in det.detect(f"本日、{name}が来所した。") if h.status == CANDIDATE]
+        assert cands == [name], (name, cands)
+    two = [h.text for h in det.detect("出席者は高橋千里\n山田太郎の二名である。") if h.status == CANDIDATE]
+    assert two == ["高橋千里", "山田太郎"]

@@ -49,6 +49,7 @@ from ..core.pdf_anon import (
     default_output_dir,
     export,
     hit_rects,
+    describe_block,
     masks_for_leftovers,
 )
 from ..core.pdf_text import PdfError, open_pdf
@@ -811,7 +812,7 @@ class PdfWindow(QWidget):
                 self._export(job, then, retried=True)  # fastモード：残っていた場所を塗って、もう一度だけ
                 return
             if self.fast:
-                job.error = "確かめ直しで語が残っていたため、書き出しませんでした。"
+                job.error = describe_block(result.leftovers)
                 self.status[id(job)] = STATUS_ERROR
                 self._refresh_files()
                 then(job, result)

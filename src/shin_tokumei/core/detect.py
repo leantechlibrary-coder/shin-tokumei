@@ -411,11 +411,14 @@ class Detector:
             if not over:
                 claim(f)
                 continue
-            # 「山田」だけが表にあって「山田太郎」を推定したときは、確認画面では推定のほうを出す。
-            # 書き出しは use_candidates=False で調べ直すので、決めないまま書き出しても「山田」は隠れる
-            # （表に氏名で入っている人が中にあるときは、2人分がつながっただけなので推定にしない）
-            if all(g.status == TABLE and g.kind in (KIND_SEI, KIND_MEI) and f.a <= g.a and g.b <= f.b
-                   for g in over) and f.kind == KIND_PERSON:
+            # 「山田」だけが表にあって「山田太郎」を推定したときは、確認画面では推定のほうを出す
+            # （「山田」が氏で入っていても、分けられずに氏名で入っていても同じ。残りの「太郎」を見落とさないため）。
+            # 書き出しは use_candidates=False で調べ直すので、決めないまま書き出しても「山田」は隠れる。
+            # 表の語だけで推定が全部埋まるとき（「山田太郎」が2つつながっただけ）は推定にしない
+            covered = {k for g in over for k in range(max(g.a, f.a), min(g.b, f.b))}
+            if f.kind == KIND_PERSON and len(covered) < f.b - f.a and all(
+                    g.status == TABLE and g.kind in (KIND_SEI, KIND_MEI, KIND_PERSON) and f.a <= g.a and g.b <= f.b
+                    for g in over):
                 for g in over:
                     found.remove(g)
                     for k in range(g.a, g.b):

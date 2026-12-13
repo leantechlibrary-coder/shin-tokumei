@@ -588,6 +588,26 @@ def unresolved_fuzzy(job: PdfJob, table: ReplacementTable, rejected: set[str]) -
     return out
 
 
+def describe_block(leftovers: list[Leftover]) -> str:
+    """書き出さなかった理由を、利用者が読める文にする（fastモードの一覧などに出す）。"""
+    parts = []
+    fuzzy = list(dict.fromkeys(lo.word for lo in leftovers if lo.where == "1文字違い"))
+    if fuzzy:
+        parts.append("置換表の語と1文字だけ違う語（" + "、".join(fuzzy) + "）が、同じ人か別の人か決まっていません。"
+                     "「確認しながら匿名化」で開いて選んでください。")
+    fname = list(dict.fromkeys(lo.word for lo in leftovers if lo.where == "ファイル名"))
+    if fname:
+        parts.append("ファイル名に名前（" + "、".join(fname) + "）が残っています。")
+    inside = [lo for lo in leftovers if lo.where in ("画像", "文字の層")]
+    if inside:
+        pages = sorted({lo.page + 1 for lo in inside if lo.page is not None})
+        where = f"（{'・'.join(map(str, pages))}ページ）" if pages else ""
+        parts.append(f"書き出す前の確かめ直しで、隠しきれていない語や注釈などが残っていました{where}。")
+    if not parts:
+        parts.append("書き出す前の確かめ直しで止まりました。")
+    return "書き出しませんでした。" + "".join(parts)
+
+
 def masks_for_leftovers(job: PdfJob, leftovers: list[Leftover]) -> int:
     """残っていた場所を手のマスクとして足す。足した数を返す。"""
     n = 0

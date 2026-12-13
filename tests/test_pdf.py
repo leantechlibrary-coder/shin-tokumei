@@ -392,3 +392,33 @@ def test_export_refuses_undecided_fuzzy(tmp_path, splitter):
     for g in s.candidate_groups(job):
         s.reject(g[0])
     assert export(job, t, tmp_path / "out", FakeOcr(), s.rejected).output is not None
+
+
+def test_full_name_candidate_supersedes_unsplit_surname_entry(tmp_path, splitter):
+    """「原告山田は」で山田を○にしたあと（氏名として入る）、「原告山田花子は」の花子を見落とさない。"""
+    lines = ["原告山田は、次のとおり主張する。これは本文の一行目です。", "原告山田花子は、被告に対し請求する。二行目です。"]
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, splitter, "c.pdf", lines, t)
+    s.accept("山田", "氏名")
+    assert t.find("山田").kind == "氏名"  # 氏と名に分けられずに入る
+    s.analyze(job)
+    assert any(h.status == CANDIDATE and h.text == "山田花子" for _, h in job.all_hits())
+    # fastモードでは、山田花子も置換表に入り、花子も隠れる
+    t2 = ReplacementTable("事件", [])
+    t2.add_person("山田", splitter)
+    s2 = AnonSession(t2, splitter, fast=True)
+    job2 = PdfJob(make_pdf(tmp_path / "d.pdf", [lines]))
+    s2.load(job2)
+    res = export(job2, t2, tmp_path / "out", FakeOcr(), s2.rejected)
+    assert res.output is not None
+    text = _out_text(res)
+    assert "山田" not in text and "花子" not in text
+
+
+def test_describe_block_says_what_stopped_export():
+    from shin_tokumei.core.pdf_anon import Leftover, describe_block
+
+    msg = describe_block([Leftover("1文字違い", 0, None, "山田太朗")])
+    assert "1文字だけ違う語（山田太朗）" in msg and "確認しながら匿名化" in msg
+    msg = describe_block([Leftover("画像", 1, (0, 0, 1, 1), "山田"), Leftover("ファイル名", None, None, "鈴木花子")])
+    assert "ファイル名に名前（鈴木花子）" in msg and "2ページ" in msg
