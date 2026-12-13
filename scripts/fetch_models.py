@@ -22,6 +22,9 @@ URL = "https://huggingface.co/PaddlePaddle/{name}_onnx/resolve/{rev}/{file}"
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     out = ROOT / "models" / "onnx"
     ok = True
     for name, rev in HF_REVISIONS.items():
