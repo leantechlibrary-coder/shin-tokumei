@@ -338,14 +338,14 @@ class NumberKeys:
     def _lost_zero(self, d: str, before: str, after: str, short_values: bool) -> str | None:
         """先頭の0が消えた番号（0123456 → 123456）。
 
-        - すぐ前が英字・$ なら見ない（数式のセルの番地 B12345、$B$12345）。
-        - 6桁以上は、単位が付いていても同じ番号とみる（123456号・第123456 で漏れないように。偶然の一致はまれ）。
-        - 5桁以下は、金額・日付・数量（12345円、第12345号）と、数字だけの値（short_values=False：図の位置や
-          長さ）のときは見ない。
+        - 6桁以上は、単位や英字が隣にあっても同じ番号とみる（123456号・第123456・TEL312345678・No123456 で
+          漏れないように。偶然の一致はまれ）。
+        - 5桁以下は、すぐ前が英字・$ のとき（数式のセルの番地 B12345、$B$12345）、金額・日付・数量
+          （12345円、第12345号）のとき、数字だけの値（short_values=False：図の位置や長さ）のときは見ない。
         """
-        if before[-1:].isascii() and (before[-1:].isalpha() or before[-1:] == "$"):
-            return None
         if len(d) < LOST_ZERO_SURE_DIGITS:
+            if before[-1:].isascii() and (before[-1:].isalpha() or before[-1:] == "$"):
+                return None
             if not short_values:
                 return None
             if after.lstrip().startswith(_UNIT_AFTER) or before.rstrip().endswith(_UNIT_BEFORE):

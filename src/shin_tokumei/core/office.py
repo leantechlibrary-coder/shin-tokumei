@@ -46,6 +46,7 @@ FILE_FILTER = "Word・Excel・テキスト・CSV (*.docx *.xlsx *.txt *.csv)"
 MAX_PARTS = 5000
 MAX_TOTAL = 1024 * 1024 * 1024  # 展開後の合計（ZIP爆弾よけ）
 MAX_DEPTH = 3  # 埋め込みの入れ子の深さ
+MAX_STYLE_CHAIN = 100  # スタイルの継ぎ方（basedOn）の深さ。Wordの文書ではふつう10もない
 
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
@@ -804,16 +805,22 @@ def _hidden_styles(pkg: "Package", owners: list[str], sink: Sink) -> set[str]:
                 if b is not None and b.get(q(W, "val")):
                     based[sid] = b.get(q(W, "val"))
 
-    def hidden(sid: str, seen: set[str]) -> bool:
-        if sid in seen:
-            return False
-        seen.add(sid)
-        v = own.get(sid)
-        if v is not None:
-            return v
-        return sid in based and hidden(based[sid], seen)
+    def hidden(sid: str) -> bool:
+        seen: set[str] = set()
+        while sid not in seen:  # 継ぎ方が輪になっていたら止める
+            if len(seen) >= MAX_STYLE_CHAIN:
+                raise OfficeError("スタイルの継ぎ方（基準にするスタイル）が深すぎるため、このファイルは扱えません。"
+                                  "Wordでスタイルを整理してから選んでください。")
+            seen.add(sid)
+            v = own.get(sid)
+            if v is not None:
+                return v
+            if sid not in based:
+                return False
+            sid = based[sid]
+        return False
 
-    out = {sid for sid in own if hidden(sid, set())}
+    out = {sid for sid in own if hidden(sid)}
     if sink.writing:
         out |= {apply_edits(sid, sink.replacer.edits(sid, as_name=True)) for sid in out}
     return out
@@ -1829,9 +1836,12 @@ def image_info_bytes(data: bytes) -> bytes | None:
 _DATA_URI = re.compile(r"data:([^,;]*)((?:;[^,;]*)*),(.*)", re.S | re.I)
 
 
+_DATA_URI_HEAD = re.compile(r"\s*data:(?:[a-z0-9.+\-]+/[a-z0-9.+\-]+)?(?:;[^,;]*)*,", re.I)
+
+
 def is_data_uri(value: str) -> bool:
-    """data: で始まる埋め込み（DATA: や前の空白も）。"""
-    return value.lstrip()[:5].lower() == "data:"
+    """data:種類, の形の埋め込み（DATA: や前の空白も）。「Data: 2024年の売上」のような文は含めない。"""
+    return bool(_DATA_URI_HEAD.match(value))
 
 
 def data_uri(uri: str) -> tuple[str, bytes, bool] | None:

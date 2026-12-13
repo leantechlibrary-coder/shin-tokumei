@@ -193,3 +193,53 @@ def test_earlier_paths_still_hold():
     src = f"原告 {NAME}\n電話 03.1234.5678\n口座 123456 です\n".encode()
     out = check_both("txt", src, secrets=["山田", "1234", "123456"]).decode()
     assert out.count("\n") == 3
+
+
+# --- 9. 5回目のレビュー：英字のすぐ後ろの番号、「Data:」で始まる文、とても深いスタイルの継ぎ方 ---
+
+@pytest.mark.parametrize("text,secret", [
+    ("連絡先 TEL312345678 まで", "312345678"),   # 0312345678 の先頭の0が消えた
+    ("口座 No123456 です", "123456"),            # 0123456 の先頭の0が消えた
+])
+def test_long_number_without_zero_right_after_letters(text, secret):
+    out = check_both("txt", text.encode(), secrets=[secret]).decode()
+    assert "番号" in out
+
+
+def test_long_number_without_zero_after_letters_in_word():
+    check_both("docx", docx(P("連絡先 TEL312345678")), secrets=["312345678"])
+
+
+@pytest.mark.parametrize("text", ["Data: 2024年の月別売上", "data: 売上の表", "DATA:説明"])
+def test_plain_text_starting_with_data_is_not_an_embed(tmp_path, text):
+    svg = f'<svg {SVG} aria-label="{text}"><rect width="1" height="1"/></svg>'
+    src = svg_docx(svg)
+    p = tmp_path / "a.docx"
+    p.write_bytes(src)
+    read_office(p)  # 止まらない
+    out = anonymize("docx", src, table())
+    assert find_leftovers("docx", out, table()) == []
+    extra = f'<root xmlns="urn:x"><item descr="{text}"/></root>'
+    src2 = docx(P("本文"), extra_parts={"word/extra.xml": extra})
+    assert find_leftovers("docx", anonymize("docx", src2, table()), table()) == []
+
+
+def test_very_deep_style_chain_gives_a_message(tmp_path):
+    chain = "".join(f'<w:style w:type="character" w:styleId="S{i}"><w:name w:val="s{i}"/>'
+                    f'<w:basedOn w:val="S{i + 1}"/></w:style>' for i in range(1500))
+    styles = HEAD + f'<w:styles {W_NS}>{chain}</w:styles>'
+    src = docx(P("本文"), extra_rels=[("rIdSt", "styles", "styles.xml")], extra_parts={"word/styles.xml": styles})
+    p = tmp_path / "a.docx"
+    p.write_bytes(src)
+    with pytest.raises(OfficeError, match="スタイルの継ぎ方"):
+        read_office(p)
+    assert find_leftovers("docx", src, table())  # 確かめ直しでも止まる（落ちない）
+
+
+def test_style_chain_loop_does_not_hang():
+    styles = (HEAD + f'<w:styles {W_NS}>'
+              '<w:style w:type="character" w:styleId="A"><w:basedOn w:val="B"/></w:style>'
+              '<w:style w:type="character" w:styleId="B"><w:basedOn w:val="A"/></w:style></w:styles>')
+    src = docx(P(f"原告 {NAME}"), extra_rels=[("rIdSt", "styles", "styles.xml")],
+               extra_parts={"word/styles.xml": styles})
+    check_both("docx", src, secrets=["山田"])
