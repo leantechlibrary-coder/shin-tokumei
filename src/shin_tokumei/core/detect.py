@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
 from .table import KIND_FIXED, KIND_MEI, KIND_PERSON, KIND_SEI, ReplacementTable
 
@@ -46,6 +47,9 @@ VARIANTS = {
 INVISIBLE = (
     set(range(0xFE00, 0xFE10)) | set(range(0xE0100, 0xE01F0)) | set(range(0x180B, 0x1810))
     | {0x034F, 0x00AD, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF}
+    # 文字の向きの制御（LRI など・LRE など・アラビア文字の印）、タグ文字、ハングルの空白の字
+    | set(range(0x2066, 0x206A)) | set(range(0x202A, 0x202F)) | {0x061C} | set(range(0xE0000, 0xE0080))
+    | {0x115F, 0x1160, 0x3164, 0xFFA0}
 )
 _CHAR_MAP = {**_DASHES, **{ord(k): v for k, v in VARIANTS.items()}, **dict.fromkeys(INVISIBLE)}
 
@@ -237,7 +241,7 @@ _D = r"[-ー]"
 PATTERNS: list[tuple[str, re.Pattern]] = [
     ("メール", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
     ("電話番号", re.compile(
-        r"(?<![\d-])(?:\+81[- ]?(?:\(0\))?|0)\d{1,4}(?:[- ()ー.・]{1,2}\d{1,4}){1,2}(?![\d-])"
+        r"(?<![\d-])(?:\+81[- ]?(?:\(0\))?|0)\d{1,4}(?:[- ()ー.・_~]{1,2}\d{1,4}){1,2}(?![\d-])"
         r"|(?<![\d-])0\d{9,10}(?![\d-])|(?<![\d+])\+81\d{9,10}(?!\d)")),
     ("事件番号", re.compile(
         r"(?:(?:令和|平成|昭和)\s*(?:元|\d{1,2})|\d{4})\s*年\s*\(\s*[^\s()]{1,6}\s*\)\s*第?\s*\d{1,6}\s*号")),
@@ -247,7 +251,7 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
 ]
 
 
-_NUMBER_FORM = re.compile(r"[〒+]?[0-9\-().・/ー]+")
+_NUMBER_FORM = re.compile(r"[〒+]?[0-9\-().・/ー_~]+")
 
 
 def number_digits(text: str) -> str | None:
@@ -261,6 +265,107 @@ def number_digits(text: str) -> str | None:
         if not d.startswith("0"):
             d = "0" + d
     return d or None
+
+
+# --- 置換表の番号を、書き方を問わず探す（数値のセル・区切りの違う番号・先頭の0が消えた番号） ---
+
+_NUM_SEP = r"[\s\-.・()ー‐/_~～〜]"
+_NUM_GROUPS = re.compile(r"(?:[+＋]\s?81" + _NUM_SEP + r"*)?[0-9０-９]+(?:" + _NUM_SEP + r"{1,2}[0-9０-９]+)*")
+MIN_NUMBER_DIGITS = 4
+# 先頭の0が消えた形（0012345 → 12345）を数と見ないときの、すぐ後ろ・すぐ前の字（金額・日付・数量など）
+_UNIT_AFTER = tuple("円年月日時分秒%％件個人名枚回歳才万億千台本冊通箇号条項番階点倍") + ("ヶ月", "か月", "カ月")
+_UNIT_BEFORE = tuple("¥￥$＄第約")
+
+
+def numeric_value(text: str | None) -> str | None:
+    """数値として書かれた文字（123456、1.23456E5、0123456）を、先頭の0を落とした整数の数字にする。"""
+    t = (text or "").strip()
+    if not t or len(t) > 40:
+        return None
+    try:
+        d = Decimal(t)
+    except InvalidOperation:
+        return None
+    if not d.is_finite() or abs(d.adjusted()) > 30 or d != d.to_integral_value():
+        return None
+    return str(abs(int(d))).lstrip("0") or "0"
+
+
+class NumberKeys:
+    """置換表の番号（電話番号・口座番号・郵便番号など）を、数字だけの形で持つ。
+
+    - digits: 区切りを除いた数字（03-1234-5678 → 0312345678、+81-3-1234-5678 も同じ）。
+      文の中の、区切りの違う番号（0312345678、03.1234.5678、03_1234_5678、+81312345678、81312345678）用。
+    - values: さらに先頭の0を落とした形。数値のセル（先頭の0が消える、1.23E6 の形になる）と、
+      先頭の0が消えたまま文字になった番号（CSVの 312345678 など）用。
+    """
+
+    def __init__(self, table: ReplacementTable):
+        self.digits: dict[str, str] = {}
+        self.values: dict[str, str] = {}
+        for e in table.entries:
+            d = number_digits(e.real)
+            if not d:
+                continue
+            v = d.lstrip("0")
+            if len(v) < MIN_NUMBER_DIGITS:
+                continue
+            self.digits.setdefault(d, e.symbol)
+            self.values.setdefault(v, e.symbol)
+
+    def __bool__(self) -> bool:
+        return bool(self.digits)
+
+    def value(self, text: str | None) -> str | None:
+        v = numeric_value(text)
+        return self.values.get(v) if v else None
+
+    def _lookup(self, raw: str, before: str, after: str) -> str | None:
+        d = number_digits(raw)
+        if not d:
+            return None
+        sym = self.digits.get(d)
+        if sym is None and d.startswith("81") and 11 <= len(d) <= 12 and "+" not in raw:
+            sym = self.digits.get("0" + d[2:])  # 「+」の取れた国番号つきの電話番号
+        if sym is None and not d.startswith("0") and "+" not in raw:
+            # 先頭の0が消えた番号。金額・日付・数量（123456円、第12345号）とは見ない
+            if not after.lstrip().startswith(_UNIT_AFTER) and not before.rstrip().endswith(_UNIT_BEFORE):
+                sym = self.values.get(d)
+        return sym
+
+    def runs(self, text: str, min_digits: int = 0) -> list[tuple[int, int, str]]:
+        """文の中の番号（区切りでつながった数字の並び）で、置換表の番号と同じもの：(始め, 終わり, 記号)。
+
+        区切りでつながった並び（「電話 03 1234 5678 内線 12」）は、つながりの一部が番号のこともあるので、
+        数字のまとまりを長いほうから当てていく。前後が数字に続くところは見ない。
+        min_digits: これより短い数字の並びは見ない（属性の値の、長さや位置の数字とぶつからないように）。
+        """
+        out: list[tuple[int, int, str]] = []
+        if not self.digits:
+            return out
+        for m in _NUM_GROUPS.finditer(text):
+            s0 = m.start()
+            if s0 > 0 and (text[s0 - 1].isdigit() or text[s0 - 1] in "+＋"):
+                continue
+            seg = m.group()
+            groups = [(g.start() + s0, g.end() + s0) for g in re.finditer(r"[0-9０-９]+", seg)]
+            plus = seg.lstrip().startswith(("+", "＋"))
+            used = [False] * len(groups)
+            n = len(groups)
+            for size in range(n, 0, -1):
+                for i in range(0, n - size + 1):
+                    if any(used[i:i + size]):
+                        continue
+                    a = s0 if (plus and i == 0) else groups[i][0]
+                    b = groups[i + size - 1][1]
+                    if sum(1 for c in text[a:b] if c.isdigit()) < min_digits:
+                        continue
+                    sym = self._lookup(text[a:b], text[max(0, a - 2):a], text[b:b + 3])
+                    if sym:
+                        out.append((a, b, sym))
+                        for k in range(i, i + size):
+                            used[k] = True
+        return sorted(out)
 
 
 def _phone_ok(s: str) -> bool:

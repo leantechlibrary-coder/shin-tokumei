@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import applog
-from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, NormText, key_of
+from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, NormText, NumberKeys, key_of
 from .detect import check_keys as _check_keys, find_leftovers_in_text  # noqa: F401（テストと書き出しで使う）
 from .detect import known_symbols, names_in_filename
 from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
@@ -383,6 +383,9 @@ def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ())
             i = nt.compact.find(k, i + len(k))
         for a, b in reversed(spans):
             s = s[:a] + rep + s[b:]
+    # 書き方の違う番号（0312345678_訴状、03.1234.5678_訴状）
+    for a, b, sym in reversed(NumberKeys(table).runs(s)):
+        s = s[:a] + wrap(sym) + s[b:]
     return safe_filename(s, max_len=120)
 
 
@@ -403,6 +406,9 @@ def filename_leftovers(name: str, table: ReplacementTable, extra_names: list[str
     for n in extra_names:
         if len(key_of(n)) >= 2 and key_of(n) in k and n not in words:
             words.append(n)
+    plain = _drop_symbols(name, table)
+    for a, b, _sym in NumberKeys(table).runs(plain):
+        words.append(plain[a:b])
     return words
 
 

@@ -151,11 +151,14 @@ def test_number_forms(text, secret):
     assert "【電話番号A】" in out.decode() or "【口座番号" in out.decode()
 
 
-def test_short_numbers_are_not_taken_for_a_number_without_zeros():
-    """先頭の0が消えた形とみるのは6桁以上だけ（短い数は金額や日付とぶつかる）。"""
+def test_numbers_without_zeros_are_not_taken_for_amounts_or_dates():
+    """先頭の0が消えた形（0001234 → 1234）は、金額・日付・数量のときは番号とみない。"""
     t = ReplacementTable("x", [])
     t.add_entry("0001234", "口座番号")
-    assert office.preview("金額 1234 円", office.Replacer(t)) == "金額 1234 円"
+    r = office.Replacer(t)
+    for text in ("金額 1234 円", "1234円", "第1234号", "¥1234", "1234年"):
+        assert office.preview(text, r) == text, text
+    assert office.preview("口座 1234", r) == "口座 【口座番号A】"
 
 
 def test_phone_written_differently_gets_the_same_symbol():
