@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import codecs
+import gzip
 import io
 import posixpath
 import re
@@ -33,7 +34,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import quote, unquote_to_bytes
 
-from .detect import TABLE, Detector, check_keys, find_leftovers_in_text, key_of, known_symbols
+from .detect import (TABLE, Detector, check_keys, find_leftovers_in_text, is_invisible, key_of, known_symbols,
+                     number_digits)
 from .symbols import wrap
 from .table import ReplacementTable
 
@@ -105,9 +107,10 @@ class OfficeLeftover:
 # 番号（数値のセル・ハイフンのない電話番号）
 # ---------------------------------------------------------------------------
 
-_NUMERIC_KEY = re.compile(r"[〒+]?[0-9\-().]+")
-_DIGIT_RUN = re.compile(r"[0-9０-９]+")
+_NUM_GROUPS = re.compile(r"(?:\+\s?81[\s\-.・()]*)?[0-9０-９]+(?:[\s\-.・()ー‐/]{1,2}[0-9０-９]+)*")
 MIN_NUMBER_DIGITS = 4
+LONG_NUMBER_DIGITS = 10  # 属性の値で番号を探す長さ（電話番号）
+MIN_VALUE_IN_TEXT = 6  # 文の中で「先頭の0が消えた番号」とみる長さ（短い数は金額や日付とぶつかるため）
 
 
 def numeric_value(text: str | None) -> str | None:
@@ -127,18 +130,19 @@ def numeric_value(text: str | None) -> str | None:
 class NumberKeys:
     """置換表の番号（電話番号・口座番号・郵便番号など）を、数字だけの形で持つ。
 
-    - digits: 区切りを除いた数字（03-1234-5678 → 0312345678）。文の中のハイフンのない番号（tel: のリンクなど）用。
-    - values: さらに先頭の0を落とした形。数値のセル（先頭の0が消える、1.23E6 の形になる）用。
+    - digits: 区切りを除いた数字（03-1234-5678 → 0312345678、+81-3-1234-5678 も同じ）。
+      文の中の、区切りの違う番号（0312345678、03.1234.5678、03・1234・5678、+81312345678）用。
+    - values: さらに先頭の0を落とした形。数値のセル（先頭の0が消える、1.23E6 の形になる）と、
+      先頭の0が消えたまま文字になった番号（CSVの 312345678 など）用。
     """
 
     def __init__(self, table: ReplacementTable):
         self.digits: dict[str, str] = {}
         self.values: dict[str, str] = {}
         for e in table.entries:
-            k = key_of(e.real)
-            if not _NUMERIC_KEY.fullmatch(k):
+            d = number_digits(e.real)
+            if not d:
                 continue
-            d = re.sub(r"\D", "", k)
             v = d.lstrip("0")
             if len(v) < MIN_NUMBER_DIGITS:
                 continue
@@ -149,15 +153,43 @@ class NumberKeys:
         v = numeric_value(text)
         return self.values.get(v) if v else None
 
+    def _lookup(self, raw: str) -> str | None:
+        d = number_digits(raw)
+        if not d:
+            return None
+        sym = self.digits.get(d)
+        if sym is None and len(d) >= MIN_VALUE_IN_TEXT and not d.startswith("0") and "+" not in raw:
+            sym = self.values.get(d)  # 先頭の0が消えた番号
+        return sym
+
     def runs(self, text: str) -> list[tuple[int, int, str]]:
-        """文の中の数字の並び（前後が数字でないもの）で、置換表の番号の数字と同じもの：(始め, 終わり, 記号)。"""
-        out = []
-        for m in _DIGIT_RUN.finditer(text):
-            d = unicodedata.normalize("NFKC", m.group())
-            sym = self.digits.get(d)
-            if sym:
-                out.append((m.start(), m.end(), sym))
-        return out
+        """文の中の番号（区切りでつながった数字の並び）で、置換表の番号と同じもの：(始め, 終わり, 記号)。
+
+        区切りでつながった並び（「電話 03 1234 5678 内線 12」）は、つながりの一部が番号のこともあるので、
+        数字のまとまりを長いほうから当てていく。前後が数字に続くところは見ない。
+        """
+        out: list[tuple[int, int, str]] = []
+        for m in _NUM_GROUPS.finditer(text):
+            s0 = m.start()
+            if s0 > 0 and (text[s0 - 1].isdigit() or text[s0 - 1] in "+"):
+                continue
+            seg = m.group()
+            groups = [(g.start() + s0, g.end() + s0) for g in re.finditer(r"[0-9０-９]+", seg)]
+            plus = seg.lstrip().startswith("+")
+            used = [False] * len(groups)
+            n = len(groups)
+            for size in range(n, 0, -1):
+                for i in range(0, n - size + 1):
+                    if any(used[i:i + size]):
+                        continue
+                    a = s0 if (plus and i == 0) else groups[i][0]
+                    b = groups[i + size - 1][1]
+                    sym = self._lookup(text[a:b])
+                    if sym:
+                        out.append((a, b, sym))
+                        for k in range(i, i + size):
+                            used[k] = True
+        return sorted(out)
 
 
 # ---------------------------------------------------------------------------
@@ -347,13 +379,32 @@ def _odd_chars(text: str) -> int:
 
 
 def _decode(data: bytes) -> tuple[str, str, bytes]:
-    """(文字, 文字コード, BOM)。BOM → JIS（ISO-2022-JP）→ UTF-8 → Shift_JIS（cp932）か EUC-JP の順にみる。"""
-    for bom, enc in ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+    """(文字, 文字コード, BOM)。BOM → BOMのないUTF-16・UTF-32 → JIS（ISO-2022-JP）→ UTF-8 →
+    Shift_JIS（cp932）か EUC-JP の順にみる。"""
+    # UTF-32 の BOM は UTF-16 の BOM で始まるので、先に見る
+    for bom, enc in ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be"),
+                     (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
         if data.startswith(bom):
             try:
                 return data[len(bom):].decode(enc), enc, bom
             except UnicodeDecodeError as e:
                 raise OfficeError("文字コードを読み取れませんでした。") from e
+    if b"\x00" in data:
+        # BOMのない UTF-16・UTF-32（UTF-8 としても読めてしまい、字の間に \0 が入って名前が切れる）
+        wide = []
+        for enc in ("utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be"):
+            try:
+                text = data.decode(enc)
+            except UnicodeDecodeError:
+                continue
+            if "\x00" not in text:
+                wide.append((_odd_chars(text), text, enc))
+        if wide:
+            odd, text, enc = min(wide, key=lambda w: w[0])
+            if odd <= len(text) // 20:
+                return text, enc, b""
+        raise OfficeError("文字コードを読み取れませんでした（\\0 の字が入っています）。"
+                          "UTF-8 か Shift_JIS で保存し直してから選んでください。")
     if b"\x1b" in data:
         # JISは7ビットの文字だけなので、UTF-8としても読めてしまう。先に見る
         if any(esc in data for esc in _JIS_ESCAPES):
@@ -525,10 +576,10 @@ class Package:
         """XMLの部品か（拡張子の大文字・小文字は問わない。種類の登録がXMLならそれも）。"""
         if name not in self.parts:
             return False
-        if name.lower().endswith(_XML_EXT):
+        if name.lower().endswith(_XML_EXT + (".svg",)):
             return True
         ct = self.content_type(name).lower()
-        return ct.endswith("xml") and not ct.startswith("image/")
+        return ct == "image/svg+xml" or (ct.endswith("xml") and not ct.startswith("image/"))
 
     def xml_parts(self) -> list[str]:
         """関係（.rels）とVMLを除いたXMLの部品。"""
@@ -639,43 +690,50 @@ def _unwrap(el) -> None:
 
 # --- 文字のつながった入れ物（段落・セルの文字） ---
 
-def _merged(sink: Sink, where: str, texts: list, preserve: bool = True) -> None:
+def _merged(sink: Sink, where: str, texts: list, preserve: bool = True, show: bool = True,
+            edit_fn=None) -> None:
     """いくつかの文字要素に分かれた1つの文を、つなげて調べ、置き換えを分けて戻す。
 
-    texts: (要素 or None) の並び。None は区切り（タブ・改行）。
+    texts: 並び。要素はその文字（el.text）、("tail", 要素) はその後ろの文字（el.tail）、None は区切り（タブ・改行）。
+    edit_fn: つなげた文字から置き換えを作る関数（ない時は sink.text）。
     """
-    chars: list[tuple[object, int] | None] = []
+    chars: list[tuple[tuple[int, str], int] | None] = []
     buf: list[str] = []
-    store: dict[int, list[str]] = {}
-    elems = {}
-    for el in texts:
-        if el is None:
+    store: dict[tuple[int, str], list[str]] = {}
+    slots: dict[tuple[int, str], tuple[object, str]] = {}
+    for item in texts:
+        if item is None:
             chars.append(None)
             buf.append("\n")
             continue
-        s = el.text or ""
-        store[id(el)] = list(s)
-        elems[id(el)] = el
+        el, slot = (item[1], "tail") if isinstance(item, tuple) else (item, "text")
+        key = (id(el), slot)
+        s = (el.tail if slot == "tail" else el.text) or ""
+        store[key] = list(s)
+        slots[key] = (el, slot)
         for k, ch in enumerate(s):
-            chars.append((el, k))
+            chars.append((key, k))
             buf.append(ch)
     text = "".join(buf)
-    edits = sink.text(where, text)
+    edits = edit_fn(text) if edit_fn is not None else sink.text(where, text, show)
     if not edits:
         return
-    touched: set[int] = set()
+    touched: set[tuple[int, str]] = set()
     for s, e, rep in sorted(edits, key=lambda x: x[0], reverse=True):
         pos = [chars[k] for k in range(s, e) if chars[k] is not None]
         if not pos:
             continue
-        first_el, first_off = pos[0]
-        for el, off in sorted(pos, key=lambda x: (id(x[0]), -x[1])):
-            del store[id(el)][off]
-            touched.add(id(el))
-        store[id(first_el)][first_off:first_off] = list(rep)
-    for i in touched:
-        el = elems[i]
-        el.text = "".join(store[i])
+        first_key, first_off = pos[0]
+        for key, off in sorted(pos, key=lambda x: (x[0], -x[1])):
+            del store[key][off]
+            touched.add(key)
+        store[first_key][first_off:first_off] = list(rep)
+    for key in touched:
+        el, slot = slots[key]
+        if slot == "tail":
+            el.tail = "".join(store[key])
+            continue
+        el.text = "".join(store[key])
         if preserve:
             el.set(q(XML_NS, "space"), "preserve")
 
@@ -691,14 +749,77 @@ def _set_attr(el, name: str, sink: Sink, where: str, formula: bool = False, as_n
 _NUMBERISH = re.compile(r"[\d\s.,:;%+\-]*")
 
 
-def _generic_text(root, sink: Sink, label: str, skip: set[str] = frozenset(), show: bool = True) -> None:
-    """ほかの決まった扱いのない文字（念のため、1つずつ置き換える）。"""
+def _generic_text(root, sink: Sink, label: str, skip: set[str] = frozenset(), show: bool = True,
+                  skip_ids: set[int] = frozenset()) -> None:
+    """ほかの決まった扱いのない文字（念のため、1つずつ置き換える）。要素の後ろの文字（tail）も見る。"""
     for el in root.iter():
-        if not isinstance(el.tag, str) or el.tag in skip:
+        if not isinstance(el.tag, str):
             continue
-        if el.text and el.text.strip() and len(el) == 0:
+        if el.tag not in skip and id(el) not in skip_ids and el.text and el.text.strip() and len(el) == 0:
             # 位置や大きさの数字だけの文字は、置き換えはするが画面には出さない
             el.text = sink.string(label, el.text, show=show and not _NUMBERISH.fullmatch(el.text))
+        if el is not root and el.tail and el.tail.strip() and ("tail", id(el)) not in skip_ids:
+            el.tail = sink.string(label, el.tail, show=show and not _NUMBERISH.fullmatch(el.tail))
+
+
+def _mixed_slots(el, out: list, top: bool = True) -> None:
+    """要素の中の文字を、文書の順に並べる（要素の文字と、子の後ろの文字）。改行にあたる要素は区切りにする。"""
+    if el.text:
+        out.append(el)
+    for ch in el:
+        if isinstance(ch.tag, str):
+            if local(ch.tag) in ("div", "p", "br", "tr", "li"):
+                out.append(None)
+            _mixed_slots(ch, out, False)
+        if ch.tail:
+            out.append(("tail", ch))
+
+
+def _generic_part(root, sink: Sink, label: str, show: bool = True) -> None:
+    """決まった扱いのない部品（関係から辿れない部品、VMLの図形、SVGなど）。
+
+    段落（Wordの w:p、図形の a:p）、Excelの文字（si・is）、フィールドのコード、VMLのテキストボックスや
+    SVGの文字（中が要素に分かれた文）は、つなげて置き換える。残りは1つずつ。
+    """
+    done: set = set()
+
+    def mark(texts):
+        for t in texts:
+            if t is None:
+                continue
+            done.add(("tail", id(t[1])) if isinstance(t, tuple) else id(t))
+
+    for p in root.iter(q(W, "p")):
+        texts = _paragraph_texts(p)
+        _merged(sink, label, texts, show=show)
+        mark(texts)
+    for group in _field_codes(root):
+        _merged(sink, label, group, show=show)
+        mark(group)
+    for p in root.iter(q(A, "p")):
+        texts = [el if el.tag == q(A, "t") else None for el in p.iter(q(A, "t"), q(A, "br"))]
+        _merged(sink, label, texts, preserve=False, show=show)
+        mark(texts)
+    for si in root.iter(q(S, "si"), q(S, "is")):
+        texts = [t for t in si.iter(q(S, "t")) if t.getparent() is None or local(t.getparent().tag) != "rPh"]
+        _merged(sink, label, texts, show=show)
+        mark(texts)
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        n = local(el.tag)
+        is_box = el.tag == q(VML, "textbox")
+        is_svg_text = n == "text" and el.tag.startswith("{http://www.w3.org/2000/svg}")
+        if not (is_box or is_svg_text):
+            continue
+        if is_box and any(isinstance(d.tag, str) and d.tag.startswith("{" + W + "}") for d in el.iter()):
+            continue  # Wordのテキストボックス（中は w:p。上でつないだ）
+        texts: list = []
+        _mixed_slots(el, texts)
+        _merged(sink, label, texts, preserve=False, show=show)
+        mark(texts)
+    _common_attrs(root, sink, label)
+    _generic_text(root, sink, label, show=show, skip_ids=done)
 
 
 def _common_attrs(root, sink: Sink, label: str) -> None:
@@ -832,6 +953,45 @@ def _field_codes(root) -> list[list]:
     return [g for g in groups if g]
 
 
+_FIELD_TOKEN = re.compile(r'"[^"]*"|[^\s"]+')
+_REF_FIELDS = {"REF", "PAGEREF", "NOTEREF"}
+
+
+def bookmark_spans(code: str) -> list[tuple[int, int]]:
+    """フィールドのコードの中で、しおりの名前を指すところ（REF・PAGEREF・NOTEREF の名前、HYPERLINK の \\l の名前、
+    名前だけのフィールド）。しおりの名前は【】なしの記号にするので、ここも同じ形にそろえる。"""
+    toks = [(m.start(), m.end(), m.group()) for m in _FIELD_TOKEN.finditer(code)]
+    out = []
+
+    def add(t):
+        a, b, w = t
+        if w.startswith('"') and w.endswith('"') and len(w) >= 2:
+            a, b = a + 1, b - 1
+        out.append((a, b))
+
+    if not toks:
+        return out
+    first = toks[0][2].strip('"')
+    if first.upper() in _REF_FIELDS and len(toks) > 1:
+        add(toks[1])
+    elif not first.isascii() and not first.startswith("\\"):
+        add(toks[0])  # 「{ 山田住所 }」のような、しおりの名前だけのフィールド
+    elif first.upper() == "HYPERLINK":
+        for k, t in enumerate(toks[:-1]):
+            if t[2].lower() == "\\l":
+                add(toks[k + 1])
+    return out
+
+
+def _field_edits(sink: Sink, where: str, code: str) -> Edits:
+    edits = sink.text(where, code)
+    if not sink.writing or not edits:
+        return edits
+    names = bookmark_spans(code)
+    return [(s, e, bare(sym) if any(a <= s and e <= b for a, b in names) else wrap(sym))
+            for s, e, sym in sink.replacer.matches(code)]
+
+
 def _word_part(pkg: Package, part: str, sink: Sink) -> None:
     root = pkg.xml(part)
     _strip_revisions(root)
@@ -839,11 +999,17 @@ def _word_part(pkg: Package, part: str, sink: Sink) -> None:
     label = _word_label(part)
     for p in root.iter(q(W, "p")):
         _merged(sink, label, _paragraph_texts(p))
+    fwhere = f"{label}（フィールド）"
     for group in _field_codes(root):
-        _merged(sink, f"{label}（フィールド）", group)
+        _merged(sink, fwhere, group, edit_fn=lambda t: _field_edits(sink, fwhere, t))
     _common_attrs(root, sink, label)
     for el in root.iter(q(W, "fldSimple")):
-        _set_attr(el, q(W, "instr"), sink, f"{label}（フィールド）")
+        v = el.get(q(W, "instr"))
+        if v:
+            edits = _field_edits(sink, fwhere, v)
+            if edits:
+                el.set(q(W, "instr"), apply_edits(v, edits))
+    _style_refs(root, sink)
     for el in root.iter(q(W, "hyperlink")):
         _set_attr(el, q(W, "tooltip"), sink, f"{label}（リンク）")
         _set_attr(el, q(W, "anchor"), sink, f"{label}（リンク）", as_name=True)
@@ -869,6 +1035,31 @@ def _numbering(pkg: Package, part: str, sink: Sink) -> None:
     root = pkg.xml(part)
     for el in root.iter(q(W, "lvlText")):
         _set_attr(el, q(W, "val"), sink, "段落番号")
+    _style_refs(root, sink)
+    _generic_text(root, sink, "段落番号", show=False)
+
+
+# スタイルを指す属性（スタイルのID）。IDとそれを指す側を同じ形（【】なしの記号）にそろえる
+_W_STYLE_REFS = {"pStyle", "rStyle", "tblStyle", "basedOn", "next", "link", "numStyleLink", "styleLink"}
+
+
+def _style_refs(root, sink: Sink) -> None:
+    for el in root.iter():
+        if isinstance(el.tag, str) and el.tag.startswith("{" + W + "}") and local(el.tag) in _W_STYLE_REFS:
+            _set_attr(el, q(W, "val"), sink, "スタイル名", as_name=True)
+
+
+def _styles(pkg: Package, part: str, sink: Sink) -> None:
+    """スタイルの名前とID（「山田様式」のような名前のスタイル）。"""
+    root = pkg.xml(part)
+    for st in root.iter(q(W, "style")):
+        _set_attr(st, q(W, "styleId"), sink, "スタイル名", as_name=True)
+        for nm in st.iter(q(W, "name"), q(W, "aliases")):
+            _set_attr(nm, q(W, "val"), sink, "スタイル名")
+    for el in root.iter(q(W, "lsdException")):
+        _set_attr(el, q(W, "name"), sink, "スタイル名")
+    _style_refs(root, sink)
+    _generic_text(root, sink, "スタイル", show=False)
 
 
 def _drawing_paragraphs(root, sink: Sink, label: str) -> None:
@@ -1285,6 +1476,106 @@ def unknown_part_message(name: str) -> str:
     return f"中を確かめられない部品（{shown}）が入っています。この部品を外してから選んでください。"
 
 
+# --- 画像に付いた情報（撮影情報・コメントなど） ---
+
+_JPEG_DROP = {0xE1, 0xED, 0xFE} | set(range(0xE3, 0xED)) | {0xEF}  # APP1（Exif・XMP）、APP13（IPTC）、コメント など
+_PNG_DROP = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+IMAGE_WARNING = ("画像（写真・図）が入っています。画像に写っている文字は読み取っていないので、名前などが"
+                 "写っていないか目で確かめてください（写真に付いていた撮影情報やコメントは消しました）。")
+
+
+def jpeg_segments(data: bytes):
+    """JPEGの、画像の本体（SOS）より前の区切り：(印, 始め, 終わり)。形が崩れていれば None。"""
+    if data[:2] != b"\xff\xd8":
+        return None
+    out = []
+    i = 2
+    n = len(data)
+    while i + 4 <= n:
+        if data[i] != 0xFF:
+            return None
+        m = data[i + 1]
+        if m == 0xFF:
+            i += 1
+            continue
+        if m == 0xDA or m == 0xD9:  # SOS（ここから画像の本体）・EOI
+            return out + [(m, i, n)]
+        if 0xD0 <= m <= 0xD7 or m == 0x01:
+            i += 2
+            continue
+        ln = int.from_bytes(data[i + 2:i + 4], "big")
+        if ln < 2 or i + 2 + ln > n:
+            return None
+        out.append((m, i, i + 2 + ln))
+        i += 2 + ln
+    return None
+
+
+def png_chunks(data: bytes):
+    """PNGの区切り：(種類, 始め, 終わり)。形が崩れていれば None。"""
+    if not data.startswith(_PNG_SIG):
+        return None
+    out = []
+    i = len(_PNG_SIG)
+    n = len(data)
+    while i + 12 <= n:
+        ln = int.from_bytes(data[i:i + 4], "big")
+        typ = data[i + 4:i + 8]
+        end = i + 12 + ln
+        if end > n:
+            return None
+        out.append((typ, i, end))
+        i = end
+        if typ == b"IEND":
+            return out
+    return None
+
+
+def strip_image_info(name: str, data: bytes) -> bytes:
+    """JPEG・PNG に付いた撮影情報（Exif）・XMP・IPTC・コメント・文字の情報を消す。絵はそのまま。"""
+    segs = jpeg_segments(data)
+    if segs is not None:
+        out = [data[:2]]
+        for m, a, b in segs:
+            if m not in _JPEG_DROP:
+                out.append(data[a:b])
+        return b"".join(out)
+    chunks = png_chunks(data)
+    if chunks is not None:
+        out = [_PNG_SIG]
+        for typ, a, b in chunks:
+            if typ not in _PNG_DROP:
+                out.append(data[a:b])
+        return b"".join(out)
+    return data
+
+
+def image_info_bytes(data: bytes) -> bytes | None:
+    """画像のうち、文字が入りうる情報の部分（JPEG は本体より前、PNG は絵の本体以外）。分からない形は None。"""
+    segs = jpeg_segments(data)
+    if segs is not None:
+        return b"".join(data[a + 4:b] for m, a, b in segs if m not in (0xDA, 0xD9))
+    chunks = png_chunks(data)
+    if chunks is not None:
+        return b"".join(data[a + 8:b - 4] for typ, a, b in chunks if typ not in (b"IDAT", b"IEND"))
+    return None
+
+
+def metafile_bytes(name: str, data: bytes) -> bytes | None:
+    """EMF・WMF（.emz・.wmz は gzip で縮めたもの）の中身。"""
+    low = name.lower()
+    if low.endswith((".emz", ".wmz")):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+                return f.read(MAX_TOTAL // 8)
+        except (OSError, EOFError):
+            return None
+    if low.endswith(_METAFILE_EXT):
+        return data
+    return None
+
+
 def _inventory(pkg: Package, sink: Sink) -> None:
     """部品を見て回る。確かめられない部品があれば止める。画像は警告を出す。"""
     _drop_printer_settings(pkg)
@@ -1295,7 +1586,9 @@ def _inventory(pkg: Package, sink: Sink) -> None:
         if k == "unknown":
             raise OfficeError(unknown_part_message(name))
         if k == "image":
-            sink.warn("画像が入っています。画像の中の文字は確かめていません。")
+            sink.warn(IMAGE_WARNING)
+            if sink.writing:
+                pkg.parts[name] = strip_image_info(name, pkg.parts[name])
     for name in pkg.xml_parts():
         if name.lower().startswith("customxml/") and local(pkg.xml(name).tag) == "DataMashup":
             raise OfficeError("Power Query のクエリが入っています。クエリを外してから選んでください。")
@@ -1360,9 +1653,13 @@ def _ooxml(pkg: Package, sink: Sink, depth: int = 0) -> None:
         for part in dict.fromkeys(word_parts):
             handled.add(part)
             _word_part(pkg, part, sink)
-        for part in pkg.related(main, "numbering"):
-            handled.add(part)
-            _numbering(pkg, part, sink)
+        for owner in [main] + pkg.related(main, "glossaryDocument"):
+            for part in pkg.related(owner, "numbering"):
+                handled.add(part)
+                _numbering(pkg, part, sink)
+            for part in pkg.related(owner, "styles") + pkg.related(owner, "stylesWithEffects"):
+                handled.add(part)
+                _styles(pkg, part, sink)
     else:
         handled |= _xlsx(pkg, sink, main)
 
@@ -1375,15 +1672,13 @@ def _ooxml(pkg: Package, sink: Sink, depth: int = 0) -> None:
         elif low.startswith("customxml/item") and "props" not in low:
             _generic_text(pkg.xml(part), sink, "文書に付いたデータ")
         elif low.endswith(".svg"):
-            _generic_text(pkg.xml(part), sink, "図（SVG）")
+            _generic_part(pkg.xml(part), sink, "図（SVG）", show=False)
         else:
-            # 決まった扱いのない部品（スタイルなど）も、文字があれば置き換える（画面には出さない）
-            _generic_text(pkg.xml(part), sink, part_label(part), show=False)
+            # 決まった扱いのない部品（関係から辿れない部品など）も、文字があれば置き換える（画面には出さない）
+            _generic_part(pkg.xml(part), sink, part_label(part), show=False)
     for part in list(pkg.parts):
         if part in pkg.parts and part.lower().endswith(".vml"):
-            root = pkg.xml(part)
-            _common_attrs(root, sink, "図形")
-            _generic_text(root, sink, "図形")
+            _generic_part(pkg.xml(part), sink, "図形")
     _external_rels(pkg, sink)
     _embeddings(pkg, sink, depth)
 
@@ -1454,11 +1749,14 @@ class _Checker:
         for k, real in self.keys:
             if len(k) < 2:
                 continue
-            for enc in ("utf-16-le", "cp932", "utf-8"):
-                try:
-                    self.byte_keys.append((k.encode(enc), real))
-                except UnicodeEncodeError:
-                    continue
+            # 比べる形（髙→高 など）と、置換表に書いたままの形（空白と目に見えない字は除く）の両方
+            raw = "".join(c for c in real if not c.isspace() and not is_invisible(c))
+            for form in dict.fromkeys((k, raw)):
+                for enc in ("utf-16-le", "cp932", "utf-8"):
+                    try:
+                        self.byte_keys.append((form.encode(enc), real))
+                    except UnicodeEncodeError:
+                        continue
 
     def add(self, where: str, word: str) -> None:
         self.found.append(OfficeLeftover(where, word))
@@ -1473,6 +1771,15 @@ class _Checker:
             self.add(where, word)
         if patterns:
             for s, e, _sym in self.numbers.runs(text):
+                self.add(where, text[s:e])
+
+    def check_long_numbers(self, where: str, text: str | None) -> None:
+        """属性の値の中の、置換表の番号と同じ10桁以上の数字（ハイフンのない電話番号など）。
+        短い数字は色・長さ・位置の数字とぶつかるので見ない。"""
+        if not text or not any(c.isdigit() for c in text):
+            return
+        for s, e, _sym in self.numbers.runs(text):
+            if len(number_digits(text[s:e]) or "") >= LONG_NUMBER_DIGITS:
                 self.add(where, text[s:e])
 
     def check_number(self, where: str, text: str | None) -> None:
@@ -1534,6 +1841,10 @@ def part_label(name: str) -> str:
         return "図形"
     if low.startswith("customxml/"):
         return "文書に付いたデータ"
+    if low.endswith(".svg"):
+        return "図（SVG）"
+    if low.endswith(".vml"):
+        return "図形"
     return "ファイルの中"
 
 
@@ -1560,8 +1871,13 @@ def _check_package(pkg: Package, ch: _Checker, depth: int, prefix: str = "") -> 
             ch.add(f"{prefix}確かめられない部品", posixpath.splitext(name)[1] or name)
             continue
         if k == "image":
-            if name.lower().endswith(_METAFILE_EXT):
-                ch.check_bytes(f"{prefix}図（EMF・WMF）の中", pkg.parts[name])
+            meta = metafile_bytes(name, pkg.parts[name])
+            if meta is not None:
+                ch.check_bytes(f"{prefix}図（EMF・WMF）の中", meta)
+            else:
+                info = image_info_bytes(pkg.parts[name])
+                if info:
+                    ch.check_bytes(f"{prefix}画像に付いた情報（撮影情報・コメントなど）", info)
             continue
         if k != "xml":
             continue
@@ -1581,8 +1897,11 @@ def _check_package(pkg: Package, ch: _Checker, depth: int, prefix: str = "") -> 
                     ch.check(label, el.text)
             if el.tail and el.tail.strip():
                 ch.check(label, el.tail)
+            attr_label = (f"{prefix}スタイル名" if local(el.tag) in _W_STYLE_REFS or label.endswith("スタイル")
+                          else label)
             for a, v in el.attrib.items():
-                ch.check(label, v, patterns=False)
+                ch.check(attr_label, v, patterns=False)
+                ch.check_long_numbers(attr_label, v)
                 if local(el.tag) == "n" and a == "v":
                     ch.check_number(label, v)  # ピボットの元データの数値
 

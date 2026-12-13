@@ -510,6 +510,12 @@ class FinishedDialog(QDialog):
                        + "\n".join(f"・{j.replaced.name}" for j in replaced))
             r.setWordWrap(True)
             lay.addWidget(r)
+        old_notes = [n for j in jobs for n in j.old_notes]
+        if old_notes:
+            o = QLabel("\n".join(old_notes))
+            o.setWordWrap(True)
+            o.setStyleSheet("color: #b00020;")
+            lay.addWidget(o)
         warned = sorted({w for j in jobs for w in j.warnings} | {n for j in jobs for n in j.notes})
         if warned:
             w = QLabel("\n".join(warned))

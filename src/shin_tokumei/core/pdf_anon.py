@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import applog
-from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, key_of
+from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, NormText, key_of
 from .detect import check_keys as _check_keys, find_leftovers_in_text  # noqa: F401（テストと書き出しで使う）
 from .detect import known_symbols, names_in_filename
 from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
@@ -368,12 +368,21 @@ class ExportResult:
 def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ()) -> str:
     """ファイル名の実名を記号に置き換える（人名などは【】なし、番号などは【】付き）。"""
     s = unicodedata.normalize("NFKC", stem)
-    entries = sorted(table.entries, key=lambda e: len(e.real), reverse=True)
+    # 比べる形（異体字・目に見えない字・空白の違いを無視）で探す。「髙橋太郎_陳述書」も「高橋太郎」の行で置き換わる
+    entries = sorted(table.entries, key=lambda e: len(key_of(e.real)), reverse=True)
     for e in entries:
-        if len(e.real) < 2:
+        k = key_of(e.real)
+        if len(k) < 2:
             continue  # 1文字の語は置き換えない（ファイル名の普通の字まで変わるため）
         rep = strip_brackets(wrap(e.symbol)) if e.kind in NAME_KINDS else wrap(e.symbol)
-        s = s.replace(unicodedata.normalize("NFKC", e.real), rep)
+        nt = NormText(s)
+        spans = []
+        i = nt.compact.find(k)
+        while i >= 0:
+            spans.append(nt.span_from_compact(i, i + len(k)))
+            i = nt.compact.find(k, i + len(k))
+        for a, b in reversed(spans):
+            s = s[:a] + rep + s[b:]
     return safe_filename(s, max_len=120)
 
 

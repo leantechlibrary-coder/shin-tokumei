@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,7 +35,9 @@ class OfficeJob:
     filename_names: list[str] = field(default_factory=list)
     output: Path | None = None
     notes: list[str] = field(default_factory=list)  # 書き出したときに知らせること
-    replaced: Path | None = None  # 書き出し直しで消した、前に書き出したファイル
+    replaced: Path | None = None  # 書き出し直しで置き換えた（消した）、前に書き出したファイル
+    old_notes: list[str] = field(default_factory=list)  # 前に書き出したファイルを残したときの知らせ
+    output_sha: str | None = None  # 書き出したときの中身の SHA-256（あとで変えられたか見分ける）
 
     def all_hits(self):
         for i in sorted(self.hits):
@@ -110,13 +113,30 @@ class OfficeExportResult:
     leftovers: list[OfficeLeftover]
     notes: list[str] = field(default_factory=list)
     replaced: Path | None = None  # 前に書き出したファイルを、新しいものに置き換えたとき
+    old_notes: list[str] = field(default_factory=list)  # 前に書き出したファイルを残したとき
+
+
+def _sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return False
 
 
 def export(job: OfficeJob, table: ReplacementTable, out_dir: Path, rejected: set[str] = frozenset()) -> OfficeExportResult:
     """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。
 
-    同じファイルをこの画面で前に書き出していれば（置換表に語を足して書き出し直すとき）、前のファイルは
-    古い内容（隠れていない語があるかもしれない）なので、新しいファイルに置き換える。ほかのファイルは上書きしない。
+    この画面で前に書き出したファイル（置換表に語を足して書き出し直すとき）は、古い内容（隠れていない語が
+    あるかもしれない）なので置き換える。ただし置き換えるのは、同じフォルダにあって、中身がこのツールが
+    書いたときのまま（SHA-256 が同じ）のときだけ。書き出したあとに直されたファイルや、ほかのフォルダの
+    ファイルは残し、新しいほうに (2) を付けて、古いほうが残っていることを知らせる。消せなかったときも知らせる。
     """
     if job.doc is None:
         raise OfficeError(job.error or "ファイルを読めていません。")
@@ -139,23 +159,37 @@ def export(job: OfficeJob, table: ReplacementTable, out_dir: Path, rejected: set
     wanted = out_dir / f"{name}{job.path.suffix.lower()}"
     old = job.output if job.output is not None and job.output.exists() else None
     replaced = None
-    if old is not None and old.parent.resolve() == out_dir.resolve() and old.name == wanted.name:
+    old_notes: list[str] = []
+    ours = (old is not None and job.output_sha is not None and _sha256(old) == job.output_sha
+            and _same_dir(old.parent, out_dir))
+    if ours and old.name == wanted.name:
         path = old  # 前に書き出したファイルを、新しい内容で置き換える
         replaced = old
     else:
         path = unique_path(wanted)
     atomic_write_bytes(path, out)
     if old is not None and old != path:
-        try:
-            old.unlink()  # 名前が変わったとき（ファイル名の名前を置換表に足したときなど）は、前のファイルを消す
-            replaced = old
-        except OSError as e:
-            applog.error("office_export_remove_old", e)
+        if ours:
+            try:
+                old.unlink()  # 名前が変わったとき（ファイル名の名前を置換表に足したときなど）は、前のファイルを消す
+                replaced = old
+            except OSError as e:
+                applog.error("office_export_remove_old", e)
+                old_notes.append(f"前に書き出した {old.name} を消せませんでした。古い内容（隠れていない語が"
+                                 "あるかもしれません）のままなので、使わずに消してください。")
+        elif not _same_dir(old.parent, out_dir):
+            old_notes.append(f"前にほかのフォルダへ書き出した {old.name} は、そのまま残しています。古い内容"
+                             "（隠れていない語があるかもしれません）なので、使わないでください。")
+        else:
+            old_notes.append(f"前に書き出した {old.name} は、書き出したあとに中身が変えられていたので、上書きせずに"
+                             f"残しました。新しいほうは {path.name} です。古いほうには隠れていない語があるかもしれません。")
     job.output = path
+    job.output_sha = hashlib.sha256(out).hexdigest()
     job.notes = notes
     job.replaced = replaced
+    job.old_notes = old_notes
     applog.stage("office_export_done")
-    return OfficeExportResult(path, [], notes, replaced)
+    return OfficeExportResult(path, [], notes, replaced, old_notes)
 
 
 def describe_block(leftovers: list[OfficeLeftover]) -> str:
