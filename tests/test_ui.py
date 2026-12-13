@@ -113,7 +113,8 @@ def test_main_window_feature_flow(qtbot, ctx, said, monkeypatch):
 
     monkeypatch.setattr(TablePickerDialog, "exec", fake_exec)
     w.start_feature(FEATURE_RESTORE)
-    assert said["info"] and "事件A" in said["info"][0]
+    assert not said["info"] and not said["error"]
+    assert len(w.windows) == 1 and w.windows[0].table.case_name == "事件A"
 
 
 def test_editor_edit_delete_save_and_export(qtbot, ctx, said, tmp_path, splitter):

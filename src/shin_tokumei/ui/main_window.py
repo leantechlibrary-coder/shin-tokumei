@@ -16,6 +16,7 @@ from . import messages
 from .settings_dialog import SettingsDialog
 from .office_window import OfficeWindow
 from .pdf_window import ModeDialog, PdfWindow, default_ocr_factory
+from .restore_window import RestoreWindow
 from .table_picker import TablePickerDialog
 
 FEATURE_PDF = "PDFを匿名化"
@@ -117,12 +118,10 @@ class MainWindow(QMainWindow):
             self._keep(win)
             win.start()
             return
-        # 3つ目の機能の中身は次の段階で作る
-        messages.info(
-            self,
-            feature,
-            f"置換表「{table.case_name}」を選びました。\n「{feature}」の画面は次の段階で作ります。",
-        )
+        if feature == FEATURE_RESTORE:
+            win = RestoreWindow(self.ctx, table)
+            self._keep(win)
+            win.start()
 
     def _keep(self, win) -> None:
         self.windows.append(win)
