@@ -536,6 +536,52 @@ class Detector:
         return out
 
 
+# --- 書き出す前の確かめ直し（PDF・Word・Excelで共通） ---
+
+def check_keys(table: ReplacementTable) -> list[tuple[str, str]]:
+    seen = {}
+    for e in table.entries:
+        k = key_of(e.real)
+        if k and k not in seen:
+            seen[k] = e.real
+    return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
+def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str],
+                           symbols: set[str]) -> list[tuple[str, int, int]]:
+    """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。
+
+    置換表の記号【…】の中だけは見ない（元の文書の【申立人 山田太郎】のような【】の中は見る）。
+    1文字の語は、隠すときと同じく「原告林」「林さん」のような形のときだけ数える。
+    英数字の語は、前後が英数字に続くときは数えない（1234567 が 91234567 の中にあっても拾わない）。
+    """
+    nt = NormText(text)
+    cs = nt.compact
+    out = []
+    for k, real in keys:
+        i = cs.find(k)
+        while i >= 0:
+            j = i + len(k)
+            if (not _within_symbol(cs, i, j, symbols) and _boundary_ok(nt, i, j)
+                    and (len(k) > 1 or _has_context(cs, i, j))):
+                s, e = nt.span_from_compact(i, j)
+                out.append((real, s, e))
+            i = cs.find(k, i + 1)
+    for kind, rx in PATTERNS:
+        for m in rx.finditer(nt.norm):
+            cr = nt.compact_range(m.start(), m.end())
+            if not cr:
+                continue
+            w = cs[cr[0]:cr[-1] + 1]
+            if kind == "電話番号" and not _phone_ok(w):
+                continue
+            if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1, symbols):
+                continue
+            s, e = nt.span_from_norm(m.start(), m.end())
+            out.append((w, s, e))
+    return out
+
+
 def names_in_filename(stem: str) -> list[str]:
     """ファイル名から人名らしい語を推定する（「山田太郎_訴状」→ ["山田太郎"]）。"""
     tok = _sudachi()

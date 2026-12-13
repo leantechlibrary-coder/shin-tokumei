@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
     "PyQt6",
     "openpyxl",
+    "lxml",
     "SudachiPy",
     "SudachiDict-core",
 ]

@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Callable
 
 from . import applog
-from .detect import CANDIDATE, FUZZY, PATTERN, PATTERNS, TABLE, Detector, DictionaryError, Hit, NormText, key_of
-from .detect import _has_context, _phone_ok, _within_symbol, known_symbols, names_in_filename
+from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, key_of
+from .detect import check_keys as _check_keys, find_leftovers_in_text  # noqa: F401（テストと書き出しで使う）
+from .detect import known_symbols, names_in_filename
 from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
 from .pdf_text import PageText, PdfDoc, PdfError, _text_layer_chars, open_pdf, read_pdf
 from .secure_file import atomic_write_bytes
@@ -82,19 +83,24 @@ def clean_real(text: str) -> str:
 
 
 class AnonSession:
-    """いくつかのPDFを、1つの置換表で匿名化する。"""
+    """いくつかのファイルを、1つの置換表で匿名化する（Word・Excelの画面でも使う）。
 
-    def __init__(self, table: ReplacementTable, splitter=None, fast: bool = False):
+    use_fuzzy=False にすると1文字違いを拾わない。1文字違いはOCRの読み違いのためのもので、
+    文字をそのまま読める Word・Excel・テキストでは使わない。
+    """
+
+    def __init__(self, table: ReplacementTable, splitter=None, fast: bool = False, use_fuzzy: bool = True):
         self.table = table
         self.splitter = splitter
         self.fast = fast
+        self.use_fuzzy = use_fuzzy
         self.rejected: set[str] = set()
         self.changed = False  # 置換表を変えたか（保存が要るか）
         self.auto_added: dict[str, tuple[str, str]] = {}  # 番号として自動で入れた語：比べる形 → (語, 種類)
 
     def detector(self, job: PdfJob | None = None) -> Detector:
         extra = [n for n in (job.filename_names if job else []) if key_of(n) not in self.rejected]
-        return Detector(self.table, self.rejected, extra)
+        return Detector(self.table, self.rejected, extra, use_fuzzy=self.use_fuzzy)
 
     # --- 読む・調べる ---
 
@@ -393,48 +399,6 @@ def filename_leftovers(name: str, table: ReplacementTable, extra_names: list[str
 
 def default_output_dir(src: Path) -> Path:
     return Path(src).parent / ANON_FOLDER_NAME
-
-
-def _check_keys(table: ReplacementTable) -> list[tuple[str, str]]:
-    seen = {}
-    for e in table.entries:
-        k = key_of(e.real)
-        if k and k not in seen:
-            seen[k] = e.real
-    return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
-
-
-def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str],
-                           symbols: set[str]) -> list[tuple[str, int, int]]:
-    """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。
-
-    置換表の記号【…】の中だけは見ない（元の文書の【申立人 山田太郎】のような【】の中は見る）。
-    1文字の語は、隠すときと同じく「原告林」「林さん」のような形のときだけ数える。
-    """
-    nt = NormText(text)
-    cs = nt.compact
-    out = []
-    for k, real in keys:
-        i = cs.find(k)
-        while i >= 0:
-            j = i + len(k)
-            if not _within_symbol(cs, i, j, symbols) and (len(k) > 1 or _has_context(cs, i, j)):
-                s, e = nt.span_from_compact(i, j)
-                out.append((real, s, e))
-            i = cs.find(k, i + 1)
-    for kind, rx in PATTERNS:
-        for m in rx.finditer(nt.norm):
-            cr = nt.compact_range(m.start(), m.end())
-            if not cr:
-                continue
-            w = cs[cr[0]:cr[-1] + 1]
-            if kind == "電話番号" and not _phone_ok(w):
-                continue
-            if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1, symbols):
-                continue
-            s, e = nt.span_from_norm(m.start(), m.end())
-            out.append((w, s, e))
-    return out
 
 
 def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int = EXPORT_DPI,
