@@ -1,0 +1,618 @@
+"""PDFの匿名化：見つけた場所の管理、書き出し、書き出す前の確かめ直し。
+
+書き出しの決まり（仕様書「3. PDFを匿名化」「8. 安全と堅牢さ」）:
+- ページを全部画像にして作り直す。隠す場所は画像に白い箱と記号を焼き込む（上に箱を重ねるだけにはしない）。
+- 注釈・フォームの文字は、読むときにページへ焼き付けて本文と同じように調べる（pdf_text.open_pdf）。
+  書き出すPDFには、元の文字の層・注釈・フォーム・しおり・添付ファイル・メタデータを残さない。
+- 読み取った文字に置換をかけた文字の層を、見えない文字として付け直す。
+- 書き出すときは推定を使わずに調べ直す（決めていない推定が、置換表の語を押しのけないように）。
+- 書き出す前に、付け直した文字の層と、画像（OCRで読み直す）の両方で、置換表の語や番号が残っていないか確かめる。
+  1文字の語も、「原告林」「林さん」のような形なら確かめる。残っていたら書き出さない。
+- 1文字違いを全部決めていなければ書き出さない（画面だけでなく、ここでも止める）。
+- ファイル名の実名は記号に置き換える（人名などは【】なし、番号は【】付き）。ファイル名も確かめる。
+- 一時ファイルに書いてから正式な名前に付け替える。同じ名前があれば (2) を付ける。元のファイルは読むだけ。
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import applog
+from .detect import CANDIDATE, FUZZY, PATTERN, PATTERNS, TABLE, Detector, DictionaryError, Hit, NormText, key_of
+from .detect import _has_context, _phone_ok, _within_symbol, known_symbols, names_in_filename
+from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
+from .pdf_text import PageText, PdfDoc, PdfError, _text_layer_chars, open_pdf, read_pdf
+from .secure_file import atomic_write_bytes
+from .symbols import strip_brackets, wrap
+from .table import KIND_FIXED, KIND_MEI, KIND_PERSON, KIND_SEI, ReplacementTable
+
+EXPORT_DPI = 200
+MASK_LABEL = "【マスク】"
+NAME_KINDS = {KIND_PERSON, KIND_SEI, KIND_MEI, "会社", KIND_FIXED}  # ファイル名で【】を付けない種類
+
+Rect = tuple[float, float, float, float]
+
+
+@dataclass
+class Mask:
+    """手でかけたマスク（ページの座標、ポイント）。"""
+
+    page: int
+    rect: Rect
+
+
+@dataclass
+class Leftover:
+    """書き出す前の確かめ直しで見つかった、残っている語。"""
+
+    where: str  # 「画像」「文字の層」「ファイル名」
+    page: int | None
+    rect: Rect | None
+    word: str
+
+
+@dataclass
+class PdfJob:
+    """1件のPDFの状態。"""
+
+    path: Path
+    doc: PdfDoc | None = None
+    error: str | None = None
+    hits: dict[int, list[Hit]] = field(default_factory=dict)
+    masks: list[Mask] = field(default_factory=list)
+    filename_names: list[str] = field(default_factory=list)
+    output: Path | None = None
+
+    def all_hits(self):
+        for i in sorted(self.hits):
+            for h in self.hits[i]:
+                yield i, h
+
+    def count(self, status: str) -> int:
+        return sum(1 for _, h in self.all_hits() if h.status == status)
+
+
+def clean_real(text: str) -> str:
+    return "".join(text.split())
+
+
+class AnonSession:
+    """いくつかのPDFを、1つの置換表で匿名化する。"""
+
+    def __init__(self, table: ReplacementTable, splitter=None, fast: bool = False):
+        self.table = table
+        self.splitter = splitter
+        self.fast = fast
+        self.rejected: set[str] = set()
+        self.changed = False  # 置換表を変えたか（保存が要るか）
+        self.auto_added: dict[str, tuple[str, str]] = {}  # 番号として自動で入れた語：比べる形 → (語, 種類)
+
+    def detector(self, job: PdfJob | None = None) -> Detector:
+        extra = [n for n in (job.filename_names if job else []) if key_of(n) not in self.rejected]
+        return Detector(self.table, self.rejected, extra)
+
+    # --- 読む・調べる ---
+
+    def load(self, job: PdfJob, ocr_engine=None, progress=None) -> None:
+        try:
+            job.doc = read_pdf(job.path, ocr_engine, progress)
+            job.filename_names = names_in_filename(job.path.stem)
+            self.analyze(job)
+        except (PdfError, DictionaryError) as e:
+            job.doc = None
+            job.error = str(e)
+
+    def analyze(self, job: PdfJob) -> None:
+        """全ページを調べる。番号は自動で置換表に入れる。fastモードでは候補も1文字違いも自動で入れる。"""
+        if job.doc is None:
+            return
+        for _round in range(4):
+            det = self.detector(job)
+            job.hits = {p.index: det.detect(p.text) for p in job.doc.pages}
+            added = False
+            for _, h in job.all_hits():
+                if h.status == PATTERN:
+                    if self._add(h.text, h.kind):
+                        self.auto_added[key_of(h.text)] = (clean_real(h.text), h.kind)
+                        added = True
+                elif self.fast and h.status == CANDIDATE:
+                    added |= self._add(h.text, h.kind)
+                elif self.fast and h.status == FUZZY:
+                    added |= self._add(h.text, h.kind)  # fastモードでは別人として扱う
+            if self.fast:
+                for n in job.filename_names:
+                    if key_of(n) not in self.rejected:
+                        added |= self._add(n, KIND_PERSON)
+            if not added:
+                return
+
+    def find(self, text: str):
+        """置換表の行を、比べる形（空白や全角半角の違いを無視）で探す。"""
+        k = key_of(text)
+        return next((e for e in self.table.entries if key_of(e.real) == k), None)
+
+    def _add(self, text: str, kind: str) -> bool:
+        real = clean_real(text)
+        if not real or self.find(real) is not None:
+            return False
+        if kind in (KIND_PERSON,):
+            parts = text.split()
+            if len(parts) == 2:
+                self.table.add_person(real, self.splitter, parts=(parts[0], parts[1]))
+            else:
+                self.table.add_person(real, self.splitter)
+        elif kind == KIND_FIXED:
+            return False
+        else:
+            self.table.add_entry(real, kind, self.splitter)
+        self.changed = True
+        return True
+
+    # --- 確認画面に出す一覧 ---
+
+    def fuzzy_groups(self, job: PdfJob) -> list[tuple[str, str, str, str, list[int]]]:
+        """1文字違い：(文字, 似ている語, 記号, 種類, ページ一覧)。"""
+        groups: dict[tuple[str, str], list] = {}
+        for page, h in job.all_hits():
+            if h.status == FUZZY:
+                g = groups.setdefault((clean_real(h.text), h.base), [h.symbol, h.kind, []])
+                g[2].append(page)
+        return [(t, b, sym, kind, pages) for (t, b), (sym, kind, pages) in groups.items()]
+
+    def candidate_groups(self, job: PdfJob) -> list[tuple[str, str, str, list[int]]]:
+        """推定した候補：(文字, 種類, 理由, ページ一覧)。ファイル名だけにある名前も入れる。"""
+        groups: dict[str, list] = {}
+        for page, h in job.all_hits():
+            if h.status == CANDIDATE:
+                g = groups.setdefault(clean_real(h.text), [h.kind, h.reason, []])
+                g[2].append(page)
+        for n in job.filename_names:
+            k = clean_real(n)
+            if key_of(k) in self.rejected or self.find(k) is not None:
+                continue
+            groups.setdefault(k, [KIND_PERSON, "ファイル名から", []])
+        return [(t, kind, reason, pages) for t, (kind, reason, pages) in groups.items()]
+
+    def number_groups(self, job: PdfJob) -> list[tuple[str, str, str, list[int]]]:
+        """番号として自動で入れた語：(文字, 種類, 記号, ページ一覧)。このPDFに出てくるものだけ。"""
+        out: dict[str, list] = {}
+        for page, h in job.all_hits():
+            k = h.key
+            if h.status == TABLE and k in self.auto_added:
+                g = out.setdefault(self.auto_added[k][0], [h.kind, h.symbol, []])
+                g[2].append(page)
+        return [(t, kind, sym, pages) for t, (kind, sym, pages) in out.items()]
+
+    # --- 確認画面からの操作 ---
+
+    def accept(self, text: str, kind: str) -> None:
+        """候補を○にする（置換表に入れる）。"""
+        self.rejected.discard(key_of(text))
+        self._add(text, kind)
+
+    def reject(self, text: str) -> None:
+        """候補や番号を×にする（この作業のあいだは出さない）。番号で置換表に入れていたら取り除く。"""
+        k = key_of(text)
+        self.rejected.add(k)
+        self.auto_added.pop(k, None)
+        for i, e in enumerate(list(self.table.entries)):
+            if key_of(e.real) == k and e.kind not in (KIND_FIXED,):
+                self.table.remove_entry(i)
+                self.changed = True
+                break
+
+    def fuzzy_same(self, text: str, base: str) -> None:
+        """1文字違いを読み違いとして、元の語と同じ記号にする。"""
+        real = clean_real(text)
+        if self.find(real) is None:
+            self.table.add_variant(real, base)
+            self.changed = True
+
+    def fuzzy_other(self, text: str, kind: str) -> None:
+        """1文字違いを別人（別のもの）として、新しい記号で入れる。"""
+        self._add(text, kind)
+
+
+# --- 箱の位置 ---
+
+def hit_rects(page: PageText, start: int, end: int) -> list[Rect]:
+    """文字の位置 [start, end) を、行ごとの四角にまとめる。"""
+    rows: list[list[float]] = []
+    prev = None
+    for ch in page.chars[start:end]:
+        if ch.bbox is None:
+            prev = None
+            continue
+        x0, y0, x1, y1 = ch.bbox
+        if prev is not None:
+            px0, py0, px1, py1 = prev
+            h = max(py1 - py0, y1 - y0, 1.0)
+            same_row = abs((y0 + y1) / 2 - (py0 + py1) / 2) < h * 0.6 and x0 > px0 - h * 0.5
+            same_col = abs((x0 + x1) / 2 - (px0 + px1) / 2) < max(px1 - px0, x1 - x0, 1.0) * 0.6 and y0 > py0
+            if same_row or same_col:
+                r = rows[-1]
+                r[0], r[1], r[2], r[3] = min(r[0], x0), min(r[1], y0), max(r[2], x1), max(r[3], y1)
+                prev = ch.bbox
+                continue
+        rows.append([x0, y0, x1, y1])
+        prev = ch.bbox
+    return [tuple(r) for r in rows]
+
+
+def _center_in(b: Rect, rects: list[Rect]) -> bool:
+    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    return any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in rects)
+
+
+def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect]) -> list[tuple[str, Rect]]:
+    """文字の層に付け直す行：(置換した文字, その行の四角)。"""
+    at_start = {h.start: h for h in hits}
+    inside = [False] * len(page.chars)
+    for h in hits:
+        for k in range(h.start, h.end):
+            inside[k] = True
+    lines: list[tuple[str, Rect]] = []
+    buf: list[str] = []
+    boxes: list[Rect] = []
+    in_mask = False
+
+    def flush():
+        nonlocal buf, boxes
+        s = "".join(buf).strip()
+        if s and boxes:
+            lines.append((s, (min(b[0] for b in boxes), min(b[1] for b in boxes),
+                              max(b[2] for b in boxes), max(b[3] for b in boxes))))
+        buf, boxes = [], []
+
+    for k, ch in enumerate(page.chars):
+        if ch.bbox is None:
+            flush()
+            in_mask = False
+            continue
+        if k in at_start:
+            h = at_start[k]
+            buf.append(wrap(h.symbol) if h.symbol else MASK_LABEL)
+            in_mask = False
+        elif inside[k]:
+            pass
+        elif masks and _center_in(ch.bbox, masks):
+            if not in_mask:
+                buf.append(MASK_LABEL)
+            in_mask = True
+            boxes.append(ch.bbox)
+            continue
+        else:
+            buf.append(ch.text)
+            in_mask = False
+        boxes.append(ch.bbox)
+    flush()
+    return lines
+
+
+# --- 書き出し ---
+
+_FONT_BYTES: bytes | None = None
+
+
+def _font_bytes() -> bytes:
+    """記号を書くための日本語の字体（PyMuPDFに入っているもの。PCの字体には頼らない）。"""
+    global _FONT_BYTES
+    if _FONT_BYTES is None:
+        import pymupdf
+
+        _FONT_BYTES = pymupdf.Font("cjk").buffer
+    return _FONT_BYTES
+
+
+def _pil_font(px: int):
+    from PIL import ImageFont
+
+    return ImageFont.truetype(io.BytesIO(_font_bytes()), max(4, int(px)))
+
+
+def draw_box(img, rect_px: tuple[int, int, int, int], label: str | None) -> None:
+    """画像に白い箱を焼き込み、記号を書く（文字が箱からはみ出さないよう、箱の中だけに書く）。"""
+    from PIL import Image, ImageDraw
+
+    x0, y0, x1, y1 = rect_px
+    d = ImageDraw.Draw(img)
+    d.rectangle([x0, y0, x1, y1], fill=(255, 255, 255), outline=(150, 150, 150), width=1)
+    if not label:
+        return
+    w, h = x1 - x0 - 2, y1 - y0 - 2
+    if w < 4 or h < 4:
+        return
+    vertical = h > w * 1.6
+    size = int((w if vertical else h) * 0.85)
+    font = _pil_font(size)
+    if vertical:
+        text_w = int(max(font.getlength(c) for c in label))
+        text_h = int(size * 1.05 * len(label))
+        scale = min(1.0, w / max(text_w, 1), h / max(text_h, 1))
+    else:
+        text_w = int(font.getlength(label))
+        scale = min(1.0, w / max(text_w, 1))
+    size = max(4, int(size * scale))
+    font = _pil_font(size)
+    tile = Image.new("RGB", (w, h), (255, 255, 255))
+    td = ImageDraw.Draw(tile)
+    if vertical:
+        y = max(0, (h - int(size * 1.05 * len(label))) // 2)
+        for c in label:
+            td.text(((w - font.getlength(c)) / 2, y), c, fill=(0, 0, 0), font=font)
+            y += size * 1.05
+    else:
+        tw = font.getlength(label)
+        td.text(((w - tw) / 2, (h - size) / 2 - size * 0.1), label, fill=(0, 0, 0), font=font)
+    img.paste(tile, (x0 + 1, y0 + 1))
+
+
+@dataclass
+class ExportResult:
+    output: Path | None
+    leftovers: list[Leftover]
+    filename_warnings: list[str] = field(default_factory=list)
+
+
+def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ()) -> str:
+    """ファイル名の実名を記号に置き換える（人名などは【】なし、番号などは【】付き）。"""
+    s = unicodedata.normalize("NFKC", stem)
+    entries = sorted(table.entries, key=lambda e: len(e.real), reverse=True)
+    for e in entries:
+        if len(e.real) < 2:
+            continue  # 1文字の語は置き換えない（ファイル名の普通の字まで変わるため）
+        rep = strip_brackets(wrap(e.symbol)) if e.kind in NAME_KINDS else wrap(e.symbol)
+        s = s.replace(unicodedata.normalize("NFKC", e.real), rep)
+    return safe_filename(s, max_len=120)
+
+
+def _drop_symbols(text: str, table: ReplacementTable) -> str:
+    """置換表の記号【…】だけを取り除く。中身が記号でない【】（元の名前の【鈴木花子】など）は残す。"""
+    symbols = known_symbols(table)
+    return re.sub(r"【([^【】]*)】", lambda m: "_" if key_of(m.group(1)) in symbols else m.group(0), text)
+
+
+def filename_leftovers(name: str, table: ReplacementTable, extra_names: list[str] = ()) -> list[str]:
+    """ファイル名に残っている置換表の語・推定した名前。"""
+    k = key_of(_drop_symbols(name, table))
+    words = []
+    for e in table.entries:
+        rk = key_of(e.real)
+        if len(rk) >= 2 and rk in k:
+            words.append(e.real)
+    for n in extra_names:
+        if len(key_of(n)) >= 2 and key_of(n) in k and n not in words:
+            words.append(n)
+    return words
+
+
+def default_output_dir(src: Path) -> Path:
+    return Path(src).parent / ANON_FOLDER_NAME
+
+
+def _check_keys(table: ReplacementTable) -> list[tuple[str, str]]:
+    seen = {}
+    for e in table.entries:
+        k = key_of(e.real)
+        if k and k not in seen:
+            seen[k] = e.real
+    return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
+def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str],
+                           symbols: set[str]) -> list[tuple[str, int, int]]:
+    """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。
+
+    置換表の記号【…】の中だけは見ない（元の文書の【申立人 山田太郎】のような【】の中は見る）。
+    1文字の語は、隠すときと同じく「原告林」「林さん」のような形のときだけ数える。
+    """
+    nt = NormText(text)
+    cs = nt.compact
+    out = []
+    for k, real in keys:
+        i = cs.find(k)
+        while i >= 0:
+            j = i + len(k)
+            if not _within_symbol(cs, i, j, symbols) and (len(k) > 1 or _has_context(cs, i, j)):
+                s, e = nt.span_from_compact(i, j)
+                out.append((real, s, e))
+            i = cs.find(k, i + 1)
+    for kind, rx in PATTERNS:
+        for m in rx.finditer(nt.norm):
+            cr = nt.compact_range(m.start(), m.end())
+            if not cr:
+                continue
+            w = cs[cr[0]:cr[-1] + 1]
+            if kind == "電話番号" and not _phone_ok(w):
+                continue
+            if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1, symbols):
+                continue
+            s, e = nt.span_from_norm(m.start(), m.end())
+            out.append((w, s, e))
+    return out
+
+
+def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int = EXPORT_DPI,
+              progress: Callable[[int, int], None] | None = None):
+    """匿名化したPDFを作る（まだ保存しない）。戻り値：(PDFのバイト列, ページごとの画像)。"""
+    import pymupdf
+    from PIL import Image
+
+    from .pdf_text import render
+
+    det = Detector(table, rejected, use_fuzzy=False, use_candidates=False)
+    src = open_pdf(job.path)
+    out = pymupdf.open()
+    images = []
+    scale = dpi / 72.0
+    try:
+        n = len(job.doc.pages)
+        for p in job.doc.pages:
+            if progress:
+                progress(p.index, n)
+            hits = [h for h in det.detect(p.text) if h.status == TABLE]
+            masks = [m.rect for m in job.masks if m.page == p.index]
+            img = Image.fromarray(render(src[p.index], dpi))
+            W, H = img.size
+
+            def px(r: Rect, pad: float = 0.8):
+                return (max(0, int((r[0] - pad) * scale)), max(0, int((r[1] - pad) * scale)),
+                        min(W - 1, int((r[2] + pad) * scale + 0.999)), min(H - 1, int((r[3] + pad) * scale + 0.999)))
+
+            for h in hits:
+                rects = hit_rects(p, h.start, h.end)
+                if not rects:
+                    continue
+                main = max(range(len(rects)), key=lambda k: rects[k][2] - rects[k][0])
+                for k, r in enumerate(rects):
+                    draw_box(img, px(r), wrap(h.symbol) if k == main else None)
+            for r in masks:
+                draw_box(img, px(r, 0), MASK_LABEL)
+            images.append(img)
+
+            page = out.new_page(width=p.width, height=p.height)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=90)
+            page.insert_image(page.rect, stream=buf.getvalue())
+            for text, r in replaced_lines(p, hits, masks):
+                h = max(r[3] - r[1], 2.0)
+                if (r[3] - r[1]) > (r[2] - r[0]) * 1.6 and len(text) > 1:
+                    h = max(r[2] - r[0], 2.0)  # 縦書きの行は横書きで、文字の幅に合わせる
+                size = min(max(h * 0.8, 3.0), 40.0)
+                room = max(p.width - r[0] - 1, 10.0)
+                length = pymupdf.get_text_length(text, fontname="japan", fontsize=size)
+                if length > room:
+                    size = max(size * room / length, 1.0)
+                page.insert_text((r[0], r[1] + size), text, fontname="japan", fontsize=size, render_mode=3)
+        if progress:
+            progress(n, n)
+        out.set_metadata({})
+        out.del_xml_metadata()
+        data = out.tobytes(garbage=4, deflate=True, clean=True, no_new_id=True)
+    finally:
+        src.close()
+        out.close()
+    return data, images
+
+
+def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], ocr_engine,
+            dpi: int = EXPORT_DPI) -> list[Leftover]:
+    """書き出す前の確かめ直し：付け直した文字の層と、画像（OCR）の両方を見る。"""
+    import numpy as np
+    import pymupdf
+
+    keys = _check_keys(table)
+    symbols = known_symbols(table)
+    left: list[Leftover] = []
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    try:
+        for i, page in enumerate(doc):
+            chars = _text_layer_chars(page)
+            pt = PageText(i, page.rect.width, page.rect.height, chars, "text")
+            for word, a, b in find_leftovers_in_text(pt.text, keys, rejected, symbols):
+                rects = hit_rects(pt, a, b)
+                if not rects:
+                    left.append(Leftover("文字の層", i, None, word))
+                for r in rects:
+                    left.append(Leftover("文字の層", i, r, word))
+            if list(page.annots()) or list(page.widgets()):
+                left.append(Leftover("文字の層", i, None, "注釈・フォーム"))
+        if doc.metadata and any(v for k, v in doc.metadata.items() if k not in ("format", "encryption")):
+            left.append(Leftover("文字の層", None, None, "メタデータ"))
+        if doc.get_toc() or doc.embfile_count():
+            left.append(Leftover("文字の層", None, None, "しおり・添付ファイル"))
+    finally:
+        doc.close()
+    if ocr_engine is not None:
+        s = 72.0 / dpi
+        for i, img in enumerate(images):
+            for line in ocr_engine.recognize(np.asarray(img.convert("RGB"))):
+                for word, a, b in find_leftovers_in_text(line.text, keys, rejected, symbols):
+                    boxes = line.char_boxes or []
+                    sel = [boxes[k] for k in range(a, min(b, len(boxes)))]
+                    if not sel:
+                        xs = [q[0] for q in line.poly]
+                        ys = [q[1] for q in line.poly]
+                        sel = [(min(xs), min(ys), max(xs), max(ys))]
+                    r = (min(q[0] for q in sel) * s, min(q[1] for q in sel) * s,
+                         max(q[2] for q in sel) * s, max(q[3] for q in sel) * s)
+                    left.append(Leftover("画像", i, r, word))
+    return left
+
+
+def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, rejected: set[str] = frozenset(),
+           progress: Callable[[str, int, int], None] | None = None, dpi: int = EXPORT_DPI) -> ExportResult:
+    """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。"""
+    if job.doc is None:
+        raise PdfError(job.error or "PDFを読めていません。")
+    out_dir = Path(out_dir)
+    pending = unresolved_fuzzy(job, table, set(rejected))
+    if pending:
+        applog.stage("pdf_export_blocked")
+        return ExportResult(None, pending)
+    applog.stage("pdf_export_build")
+    data, images = build_pdf(job, table, set(rejected), dpi,
+                             (lambda i, n: progress("作っています", i, n)) if progress else None)
+    applog.stage("pdf_export_recheck")
+    if progress:
+        progress("確かめ直しています", 0, 1)
+    left = recheck(data, images, table, set(rejected), ocr_engine, dpi)
+    name = output_name(job.path.stem, table, job.filename_names)
+    warn = filename_leftovers(name, table, [n for n in job.filename_names if key_of(n) not in rejected])
+    for w in warn:
+        left.append(Leftover("ファイル名", None, None, w))
+    if left:
+        applog.stage("pdf_export_blocked")
+        return ExportResult(None, left)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = unique_path(out_dir / f"{name}.pdf")
+    atomic_write_bytes(path, data)
+    job.output = path
+    applog.stage("pdf_export_done")
+    return ExportResult(path, [])
+
+
+def unresolved_fuzzy(job: PdfJob, table: ReplacementTable, rejected: set[str]) -> list[Leftover]:
+    """まだ決めていない1文字違い。残っていれば書き出さない（画面の止め方に頼らない）。"""
+    det = Detector(table, rejected, use_candidates=False)
+    out = []
+    for p in job.doc.pages:
+        for h in det.detect(p.text):
+            if h.status == FUZZY:
+                out.append(Leftover("1文字違い", p.index, None, clean_real(h.text)))
+    return out
+
+
+def describe_block(leftovers: list[Leftover]) -> str:
+    """書き出さなかった理由を、利用者が読める文にする（fastモードの一覧などに出す）。"""
+    parts = []
+    fuzzy = list(dict.fromkeys(lo.word for lo in leftovers if lo.where == "1文字違い"))
+    if fuzzy:
+        parts.append("置換表の語と1文字だけ違う語（" + "、".join(fuzzy) + "）が、同じ人か別の人か決まっていません。"
+                     "「確認しながら匿名化」で開いて選んでください。")
+    fname = list(dict.fromkeys(lo.word for lo in leftovers if lo.where == "ファイル名"))
+    if fname:
+        parts.append("ファイル名に名前（" + "、".join(fname) + "）が残っています。")
+    inside = [lo for lo in leftovers if lo.where in ("画像", "文字の層")]
+    if inside:
+        pages = sorted({lo.page + 1 for lo in inside if lo.page is not None})
+        where = f"（{'・'.join(map(str, pages))}ページ）" if pages else ""
+        parts.append(f"書き出す前の確かめ直しで、隠しきれていない語や注釈などが残っていました{where}。")
+    if not parts:
+        parts.append("書き出す前の確かめ直しで止まりました。")
+    return "書き出しませんでした。" + "".join(parts)
+
+
+def masks_for_leftovers(job: PdfJob, leftovers: list[Leftover]) -> int:
+    """残っていた場所を手のマスクとして足す。足した数を返す。"""
+    n = 0
+    for lo in leftovers:
+        if lo.page is not None and lo.rect is not None:
+            job.masks.append(Mask(lo.page, lo.rect))
+            n += 1
+    return n

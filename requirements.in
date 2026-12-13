@@ -4,3 +4,12 @@ PyQt6
 openpyxl
 SudachiPy
 SudachiDict-core
+# PDF（PyMuPDF はAGPL。1.x は余計な部品を引き込まないので 1.28 に固定）
+PyMuPDF==1.28.2
+Pillow
+numpy
+# OCR（ONNX のモデルを onnxruntime で動かす。PaddlePaddle などは入れない）
+onnxruntime
+opencv-python-headless
+pyclipper
+PyYAML

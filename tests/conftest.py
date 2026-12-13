@@ -44,3 +44,61 @@ def protector():
 @pytest.fixture
 def splitter():
     return SpaceOnlySplitter()
+
+
+TINY_OCR = __import__("pathlib").Path(__file__).resolve().parent / "fixtures" / "tiny_ocr"
+
+
+def tiny_hashes() -> dict[str, str]:
+    from shin_tokumei.core.ocr_engine import sha256_of
+
+    return {f"{p.parent.name}/{p.name}": sha256_of(p) for p in TINY_OCR.rglob("inference.*")}
+
+
+def make_tiny_ocr():
+    """本物と同じ入出力の形の小さなモデルで動くOCR（読み取る中身はでたらめ）。"""
+    from shin_tokumei.core.ocr_engine import OcrEngine
+
+    return OcrEngine(models_dir=TINY_OCR, expected_hashes=tiny_hashes())
+
+
+@pytest.fixture
+def tiny_ocr():
+    return make_tiny_ocr()
+
+
+def make_pdf(path, pages, rotation=0, metadata=None, extras=None):
+    """テスト用のPDFを作る。pages は各ページの行の一覧。
+
+    extras に実名を渡すと、1ページ目にその名前の入った注釈（文字の注釈と付箋）とフォームの欄、
+    しおり、添付ファイルを付ける。
+    """
+    import pymupdf
+
+    doc = pymupdf.open()
+    for lines in pages:
+        page = doc.new_page()
+        if rotation:
+            page.set_rotation(rotation)
+        y = 72
+        for line in lines:
+            page.insert_text((72, y), line, fontname="japan", fontsize=11)
+            y += 24
+    if extras:
+        page = doc[0]
+        page.add_freetext_annot(pymupdf.Rect(72, 400, 360, 430), f"注釈：{extras}", fontsize=11, fontname="japan")
+        page.add_text_annot((450, 72), f"付箋：{extras}")
+        w = pymupdf.Widget()
+        w.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        w.field_name = "name"
+        w.field_value = extras
+        w.text_font = "japan"
+        w.rect = pymupdf.Rect(72, 450, 300, 475)
+        page.add_widget(w)
+        doc.set_toc([[1, f"{extras}のしおり", 1]])
+        doc.embfile_add("memo.txt", extras.encode("utf-8"))
+    if metadata:
+        doc.set_metadata(metadata)
+    doc.save(str(path))
+    doc.close()
+    return path

@@ -15,6 +15,10 @@
 - 元のファイルは読むだけ。書き出しは一時ファイルに書いてから名前を付け替える。
 - 画面に出す文は日本語で、利用者がそのまま読める文にする。
 - 画面に依存しない処理は src/shin_tokumei/core に置き、テストを付ける。
+- 起動したら最初に core/offline.enforce() を呼ぶ（外への接続を止める）。
+- OCRのモデルは models/onnx/ に置き、アプリと一緒に配る。取ってくるのは scripts/fetch_models.py（開発・ビルドだけ）。版とSHA-256は core/ocr_engine.py に固定。
+- PDFの書き出しは、隠す場所を画像に焼き込む（上に箱を重ねるだけにしない）。書き出す前に文字の層・画像（OCR）・ファイル名を確かめ直し、残っていたら書き出さない。
+- 【】の中を記号とみなして飛ばすのは、中身が置換表の記号のときだけ。書き出しは推定を使わずに調べ直す。注釈・フォームは焼き付けてから読む。
 
 ## 記録ルール
 - このファイルには方針・ルール・前提だけを短く書く。
@@ -25,4 +29,5 @@
 ## テスト
 - `pip install --require-hashes -r requirements.txt -r requirements-dev.txt` → `pytest`
 - Linuxでは暗号化を tests/conftest.py の FakeProtector で代用する。DPAPIのテストはWindows（GitHub Actions）で動く。
+- OCRは tests/fixtures/tiny_ocr の小さなモデルでつながりを確かめる。本物のモデルのテスト（tests/test_real_ocr.py）は models/onnx/ があるときだけ動く（Actionsでは取ってきて動かす）。
 - 部品を変えたら requirements*.in を直し、pip-compile --generate-hashes で .txt を作り直す。
