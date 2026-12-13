@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Callable
 
 from . import applog
-from .detect import CANDIDATE, FUZZY, PATTERN, PATTERNS, TABLE, Detector, DictionaryError, Hit, NormText, key_of
-from .detect import _has_context, _phone_ok, _within_symbol, known_symbols, names_in_filename
+from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, NormText, NumberKeys, key_of
+from .detect import check_keys as _check_keys, find_leftovers_in_text  # noqa: F401（テストと書き出しで使う）
+from .detect import known_symbols, names_in_filename
 from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
 from .pdf_text import PageText, PdfDoc, PdfError, _text_layer_chars, open_pdf, read_pdf
 from .secure_file import atomic_write_bytes
@@ -82,19 +83,24 @@ def clean_real(text: str) -> str:
 
 
 class AnonSession:
-    """いくつかのPDFを、1つの置換表で匿名化する。"""
+    """いくつかのファイルを、1つの置換表で匿名化する（Word・Excelの画面でも使う）。
 
-    def __init__(self, table: ReplacementTable, splitter=None, fast: bool = False):
+    use_fuzzy=False にすると1文字違いを拾わない。1文字違いはOCRの読み違いのためのもので、
+    文字をそのまま読める Word・Excel・テキストでは使わない。
+    """
+
+    def __init__(self, table: ReplacementTable, splitter=None, fast: bool = False, use_fuzzy: bool = True):
         self.table = table
         self.splitter = splitter
         self.fast = fast
+        self.use_fuzzy = use_fuzzy
         self.rejected: set[str] = set()
         self.changed = False  # 置換表を変えたか（保存が要るか）
         self.auto_added: dict[str, tuple[str, str]] = {}  # 番号として自動で入れた語：比べる形 → (語, 種類)
 
     def detector(self, job: PdfJob | None = None) -> Detector:
         extra = [n for n in (job.filename_names if job else []) if key_of(n) not in self.rejected]
-        return Detector(self.table, self.rejected, extra)
+        return Detector(self.table, self.rejected, extra, use_fuzzy=self.use_fuzzy)
 
     # --- 読む・調べる ---
 
@@ -362,12 +368,24 @@ class ExportResult:
 def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ()) -> str:
     """ファイル名の実名を記号に置き換える（人名などは【】なし、番号などは【】付き）。"""
     s = unicodedata.normalize("NFKC", stem)
-    entries = sorted(table.entries, key=lambda e: len(e.real), reverse=True)
+    # 比べる形（異体字・目に見えない字・空白の違いを無視）で探す。「髙橋太郎_陳述書」も「高橋太郎」の行で置き換わる
+    entries = sorted(table.entries, key=lambda e: len(key_of(e.real)), reverse=True)
     for e in entries:
-        if len(e.real) < 2:
+        k = key_of(e.real)
+        if len(k) < 2:
             continue  # 1文字の語は置き換えない（ファイル名の普通の字まで変わるため）
         rep = strip_brackets(wrap(e.symbol)) if e.kind in NAME_KINDS else wrap(e.symbol)
-        s = s.replace(unicodedata.normalize("NFKC", e.real), rep)
+        nt = NormText(s)
+        spans = []
+        i = nt.compact.find(k)
+        while i >= 0:
+            spans.append(nt.span_from_compact(i, i + len(k)))
+            i = nt.compact.find(k, i + len(k))
+        for a, b in reversed(spans):
+            s = s[:a] + rep + s[b:]
+    # 書き方の違う番号（0312345678_訴状、03.1234.5678_訴状）
+    for a, b, sym in reversed(NumberKeys(table).runs(s)):
+        s = s[:a] + wrap(sym) + s[b:]
     return safe_filename(s, max_len=120)
 
 
@@ -388,53 +406,14 @@ def filename_leftovers(name: str, table: ReplacementTable, extra_names: list[str
     for n in extra_names:
         if len(key_of(n)) >= 2 and key_of(n) in k and n not in words:
             words.append(n)
+    plain = _drop_symbols(name, table)
+    for a, b, _sym in NumberKeys(table).runs(plain):
+        words.append(plain[a:b])
     return words
 
 
 def default_output_dir(src: Path) -> Path:
     return Path(src).parent / ANON_FOLDER_NAME
-
-
-def _check_keys(table: ReplacementTable) -> list[tuple[str, str]]:
-    seen = {}
-    for e in table.entries:
-        k = key_of(e.real)
-        if k and k not in seen:
-            seen[k] = e.real
-    return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
-
-
-def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str],
-                           symbols: set[str]) -> list[tuple[str, int, int]]:
-    """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。
-
-    置換表の記号【…】の中だけは見ない（元の文書の【申立人 山田太郎】のような【】の中は見る）。
-    1文字の語は、隠すときと同じく「原告林」「林さん」のような形のときだけ数える。
-    """
-    nt = NormText(text)
-    cs = nt.compact
-    out = []
-    for k, real in keys:
-        i = cs.find(k)
-        while i >= 0:
-            j = i + len(k)
-            if not _within_symbol(cs, i, j, symbols) and (len(k) > 1 or _has_context(cs, i, j)):
-                s, e = nt.span_from_compact(i, j)
-                out.append((real, s, e))
-            i = cs.find(k, i + 1)
-    for kind, rx in PATTERNS:
-        for m in rx.finditer(nt.norm):
-            cr = nt.compact_range(m.start(), m.end())
-            if not cr:
-                continue
-            w = cs[cr[0]:cr[-1] + 1]
-            if kind == "電話番号" and not _phone_ok(w):
-                continue
-            if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1, symbols):
-                continue
-            s, e = nt.span_from_norm(m.start(), m.end())
-            out.append((w, s, e))
-    return out
 
 
 def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int = EXPORT_DPI,

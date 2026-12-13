@@ -2,6 +2,8 @@
 #   pip-compile --generate-hashes --output-file=requirements.txt requirements.in
 PyQt6
 openpyxl
+# Word・Excel のXMLを直接読み書きする（名前空間の書き方を崩さないため ElementTree ではなく lxml）
+lxml
 SudachiPy
 SudachiDict-core
 # PDF（PyMuPDF はAGPL。1.x は余計な部品を引き込まないので 1.28 に固定）

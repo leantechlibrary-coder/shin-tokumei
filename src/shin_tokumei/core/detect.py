@@ -6,7 +6,8 @@
 3. 決まった形の番号（電話番号・メール・事件番号・車の登録番号・郵便番号）。pattern
 4. 表にない語の推定（人名・住所・会社・口座番号・生年月日）。candidate。○を押すと置換表に入る。
 
-比べるときは、文字ごとにNFKCで正規化し、空白・改行を詰めて比べる（「山田 太郎」も「山田太郎」として見つかる）。
+比べるときは、文字ごとにNFKCで正規化し（名前によく出る異体字もそろえ、目に見えない字は除く）、空白・改行を詰めて比べる
+（「山田 太郎」も「山田太郎」として、「髙橋」も「高橋」として見つかる）。
 見つけた場所は、元の文字列の位置（start, end）で返す。
 """
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
 from .table import KIND_FIXED, KIND_MEI, KIND_PERSON, KIND_SEI, ReplacementTable
 
@@ -28,9 +30,37 @@ FUZZY_INDEL_MIN_LEN = 6  # 1文字多い・少ないも拾う長さ（短い語�
 
 _DASHES = dict.fromkeys(map(ord, "‐‑‒–—―−﹣"), "-")
 
+# 名前によく出る異体字・旧字体は、比べるときに通常の字にそろえる（「髙橋」と「高橋」、「渡邊」と「渡辺」を
+# 同じ語とみる）。Word・Excelは1文字違いを拾わないので、字の違いで名字が残らないようにするため。
+# 別の名字になりうる組（斎と斉、竜と龍など）はそろえない。
+VARIANTS = {
+    "髙": "高", "﨑": "崎", "嵜": "崎", "碕": "崎", "邊": "辺", "邉": "辺", "澤": "沢", "濱": "浜", "濵": "浜",
+    "齋": "斎", "齊": "斉", "櫻": "桜", "廣": "広", "國": "国", "眞": "真", "惠": "恵", "德": "徳", "槇": "槙",
+    "瀨": "瀬", "冨": "富", "曻": "昇", "藪": "薮", "籔": "薮", "黑": "黒", "峯": "峰", "嶋": "島", "嶌": "島",
+    "舘": "館", "桒": "桑", "栁": "柳", "髮": "髪", "壽": "寿", "實": "実", "與": "与", "邨": "村", "淺": "浅",
+    "會": "会", "增": "増", "藏": "蔵", "龜": "亀", "榮": "栄", "﨔": "欅", "𠮷": "吉",
+}
+
+# 目に見えない字は、比べるときに取り除く。異体字の印（「葛󠄀城」「辻󠄀」のように字の後ろに付いて形を選ぶ印）、
+# ゼロ幅の空白・つなぎ、BOM、ソフトハイフンなど。登記や戸籍に合わせた字や、コピーで紛れ込んだ空白で
+# 名前が置き換わらないのを防ぐ。
+INVISIBLE = (
+    set(range(0xFE00, 0xFE10)) | set(range(0xE0100, 0xE01F0)) | set(range(0x180B, 0x1810))
+    | {0x034F, 0x00AD, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xFEFF}
+    # 文字の向きの制御（LRI など・LRE など・アラビア文字の印）、タグ文字、ハングルの空白の字
+    | set(range(0x2066, 0x206A)) | set(range(0x202A, 0x202F)) | {0x061C} | set(range(0xE0000, 0xE0080))
+    | {0x115F, 0x1160, 0x3164, 0xFFA0}
+)
+_CHAR_MAP = {**_DASHES, **{ord(k): v for k, v in VARIANTS.items()}, **dict.fromkeys(INVISIBLE)}
+
 
 def norm_char(ch: str) -> str:
-    return unicodedata.normalize("NFKC", ch).translate(_DASHES)
+    """比べるときの形の1文字（目に見えない字は空になる）。"""
+    return unicodedata.normalize("NFKC", ch).translate(_CHAR_MAP)
+
+
+def is_invisible(ch: str) -> bool:
+    return ord(ch) in INVISIBLE
 
 
 def key_of(text: str) -> str:
@@ -81,12 +111,18 @@ class NormText:
         self.c2n = c2n
         self.n2c = n2c
 
+    def _end(self, e: int) -> int:
+        """終わりの位置を、すぐ後ろに続く目に見えない字（異体字の印など）の後ろまで延ばす。"""
+        while e < len(self.text) and is_invisible(self.text[e]):
+            e += 1
+        return e
+
     def span_from_compact(self, i: int, j: int) -> tuple[int, int]:
         """詰めた位置 [i, j) → 元の位置 [start, end)。"""
-        return self.nmap[self.c2n[i]], self.nmap[self.c2n[j - 1]] + 1
+        return self.nmap[self.c2n[i]], self._end(self.nmap[self.c2n[j - 1]] + 1)
 
     def span_from_norm(self, a: int, b: int) -> tuple[int, int]:
-        return self.nmap[a], self.nmap[b - 1] + 1
+        return self.nmap[a], self._end(self.nmap[b - 1] + 1)
 
     def compact_range(self, a: int, b: int) -> list[int]:
         """正規化した位置 [a, b) に入る、詰めた位置の一覧。"""
@@ -203,15 +239,161 @@ def _find_all(s: str, sub: str):
 
 _D = r"[-ー]"
 PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("メール", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
+    # 語の途中から始めない（長い英数字の並びで、始めの位置ごとに末尾まで見直して遅くならないように）
+    ("メール", re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")),
     ("電話番号", re.compile(
-        r"(?<![\d-])(?:\+81[- ]?|0)\d{1,4}(?:[- ()ー]{1,2}\d{1,4}){1,2}(?![\d-])|(?<![\d-])0\d{9,10}(?![\d-])")),
+        r"(?<![\d-])(?:\+81[- ]?(?:\(0\))?|0)\d{1,4}(?:[- ()ー.・_~〜]{1,2}\d{1,4}){1,2}(?![\d-])"
+        r"|(?<![\d-])0\d{9,10}(?![\d-])|(?<![\d+])\+81\d{9,10}(?!\d)")),
     ("事件番号", re.compile(
         r"(?:(?:令和|平成|昭和)\s*(?:元|\d{1,2})|\d{4})\s*年\s*\(\s*[^\s()]{1,6}\s*\)\s*第?\s*\d{1,6}\s*号")),
     ("車の登録番号", re.compile(
         r"[一-鿿]{1,4}\s?\d{2,3}\s?[ぁ-ん]\s?(?:\d{1,2}" + _D + r"\d{2}|[・.]{1,3}\d{1,3}|\d{4})(?!\d)")),
     ("郵便番号", re.compile(r"(?<=〒)\s*\d{3}" + _D + r"?\d{4}(?!\d)|(?<![\d-])\d{3}" + _D + r"\d{4}(?![\d-])")),
 ]
+
+
+_NUMBER_FORM = re.compile(r"[〒+]?[0-9\-().・/ー_~〜]+")
+
+
+def number_digits(text: str) -> str | None:
+    """番号の数字だけの形（03-1234-5678 → 0312345678、+81-3-1234-5678 → 0312345678）。番号の形でなければ None。"""
+    k = key_of(text)
+    if not k or not _NUMBER_FORM.fullmatch(k):
+        return None
+    d = re.sub(r"\D", "", k)
+    if k.startswith("+81"):
+        d = d[2:]
+        if not d.startswith("0"):
+            d = "0" + d
+    return d or None
+
+
+# --- 置換表の番号を、書き方を問わず探す（数値のセル・区切りの違う番号・先頭の0が消えた番号） ---
+
+_NUM_SEP = r"[\s\-.・()ー‐/_~～〜]"
+_NUM_GROUPS = re.compile(r"(?:[+＋]\s?81" + _NUM_SEP + r"*)?[0-9０-９]+(?:" + _NUM_SEP + r"{1,2}[0-9０-９]+)*")
+MIN_NUMBER_DIGITS = 4
+LOST_ZERO_SURE_DIGITS = 6  # 先頭の0が消えた形を、単位が付いていても番号とみる桁数
+# 先頭の0が消えた形（0012345 → 12345）を数と見ないときの、すぐ後ろ・すぐ前の字（金額・日付・数量など）
+_UNIT_AFTER = tuple("円年月日時分秒%％件個人名枚回歳才万億千台本冊通箇号条項番階点倍") + ("ヶ月", "か月", "カ月")
+_UNIT_BEFORE = tuple("¥￥$＄第約")
+
+
+def numeric_value(text: str | None) -> str | None:
+    """数値として書かれた文字（123456、1.23456E5、0123456）を、先頭の0を落とした整数の数字にする。"""
+    t = (text or "").strip()
+    if not t or len(t) > 40:
+        return None
+    try:
+        d = Decimal(t)
+    except InvalidOperation:
+        return None
+    if not d.is_finite() or abs(d.adjusted()) > 30 or d != d.to_integral_value():
+        return None
+    return str(abs(int(d))).lstrip("0") or "0"
+
+
+class NumberKeys:
+    """置換表の番号（電話番号・口座番号・郵便番号など）を、数字だけの形で持つ。
+
+    - digits: 区切りを除いた数字（03-1234-5678 → 0312345678、+81-3-1234-5678 も同じ）。
+      文の中の、区切りの違う番号（0312345678、03.1234.5678、03_1234_5678、+81312345678、81312345678）用。
+    - values: さらに先頭の0を落とした形。数値のセル（先頭の0が消える、1.23E6 の形になる）と、
+      先頭の0が消えたまま文字になった番号（CSVの 312345678 など）用。
+    """
+
+    def __init__(self, table: ReplacementTable):
+        self.digits: dict[str, str] = {}
+        self.values: dict[str, str] = {}
+        for e in table.entries:
+            d = number_digits(e.real)
+            if not d:
+                continue
+            v = d.lstrip("0")
+            if len(v) < MIN_NUMBER_DIGITS:
+                continue
+            self.digits.setdefault(d, e.symbol)
+            self.values.setdefault(v, e.symbol)
+        # 国番号（81）が付いた形もあるので、2桁多くまで試す
+        self.max_digits = max((len(d) for d in self.digits), default=0) + 2
+
+    def __bool__(self) -> bool:
+        return bool(self.digits)
+
+    def value(self, text: str | None) -> str | None:
+        v = numeric_value(text)
+        return self.values.get(v) if v else None
+
+    def _lookup(self, raw: str, before: str, after: str, short_values: bool) -> str | None:
+        d = number_digits(raw)
+        if not d:
+            return None
+        sym = self.digits.get(d)
+        if sym is None and d.startswith("81") and 11 <= len(d) <= 12 and "+" not in raw:
+            sym = self.digits.get("0" + d[2:])  # 「+」の取れた国番号つきの電話番号
+        if sym is None and not d.startswith("0") and "+" not in raw:
+            sym = self._lost_zero(d, before, after, short_values)
+        return sym
+
+    def _lost_zero(self, d: str, before: str, after: str, short_values: bool) -> str | None:
+        """先頭の0が消えた番号（0123456 → 123456）。
+
+        - 6桁以上は、単位や英字が隣にあっても同じ番号とみる（123456号・第123456・TEL312345678・No123456 で
+          漏れないように。偶然の一致はまれ）。
+        - 5桁以下は、すぐ前が英字・$ のとき（数式のセルの番地 B12345、$B$12345）、金額・日付・数量
+          （12345円、第12345号）のとき、数字だけの値（short_values=False：図の位置や長さ）のときは見ない。
+        """
+        if len(d) < LOST_ZERO_SURE_DIGITS:
+            if before[-1:].isascii() and (before[-1:].isalpha() or before[-1:] == "$"):
+                return None
+            if not short_values:
+                return None
+            if after.lstrip().startswith(_UNIT_AFTER) or before.rstrip().endswith(_UNIT_BEFORE):
+                return None
+        return self.values.get(d)
+
+    def runs(self, text: str, min_digits: int = 0, short_values: bool = True) -> list[tuple[int, int, str]]:
+        """文の中の番号（区切りでつながった数字の並び）で、置換表の番号と同じもの：(始め, 終わり, 記号)。
+
+        区切りでつながった並び（「電話 03 1234 5678 内線 12」）は、つながりの一部が番号のこともあるので、
+        数字のまとまりを長いほうから当てていく。置換表のいちばん長い番号より数字が多い並びは試さない
+        （数字の続く表でも、時間が数字の数に比例するように）。前後が数字に続くところは見ない。
+        min_digits: これより短い数字の並びは見ない（属性の値の、長さや位置の数字とぶつからないように）。
+        short_values: False なら、先頭の0が消えた5桁以下の番号は見ない（数字だけの値）。
+        """
+        out: list[tuple[int, int, str]] = []
+        if not self.digits:
+            return out
+        for m in _NUM_GROUPS.finditer(text):
+            s0 = m.start()
+            if s0 > 0 and (text[s0 - 1].isdigit() or text[s0 - 1] in "+＋"):
+                continue
+            seg = m.group()
+            groups = [(g.start() + s0, g.end() + s0) for g in re.finditer(r"[0-9０-９]+", seg)]
+            plus = seg.lstrip().startswith(("+", "＋"))
+            n = len(groups)
+            cands = []
+            for i in range(n):
+                count = 0
+                for j in range(i, n):
+                    count += groups[j][1] - groups[j][0]
+                    if count > self.max_digits:
+                        break
+                    if count >= min_digits:
+                        cands.append((j - i + 1, i, j))
+            cands.sort(key=lambda c: (-c[0], c[1]))
+            used = [False] * n
+            for _size, i, j in cands:
+                if any(used[i:j + 1]):
+                    continue
+                a = s0 if (plus and i == 0) else groups[i][0]
+                b = groups[j][1]
+                sym = self._lookup(text[a:b], text[max(0, a - 2):a], text[b:b + 3], short_values)
+                if sym:
+                    out.append((a, b, sym))
+                    for k in range(i, j + 1):
+                        used[k] = True
+        return sorted(out)
 
 
 def _phone_ok(s: str) -> bool:
@@ -340,7 +522,27 @@ class Detector:
 
         keys = self._table_keys()
         table_keys = {k for k, _ in keys}
+        # 置換表の番号（数字だけの形）。「+81-3-…」「03.1234.5678」のように書き方が違っても同じ記号にする
+        table_digits: dict[str, tuple[str, str]] = {}
+        for e in self.table.entries:
+            d = number_digits(e.real)
+            if d and len(d.lstrip("0")) >= 4:
+                table_digits.setdefault(d, (e.symbol, e.kind))
         symbols = known_symbols(self.table)
+
+        # 0. 置換表の番号と同じ数字の、書き方の違う番号（「+81-3-1234-5678」「03.1234.5678」）は、同じ記号にする。
+        #   1文字違いより先に見る（数字の書き方の違いを読み違いとみないように）
+        if table_digits:
+            for kind, rx in PATTERNS:
+                for m in rx.finditer(nt.norm):
+                    cr = nt.compact_range(m.start(), m.end())
+                    if not cr:
+                        continue
+                    ci, cj = cr[0], cr[-1] + 1
+                    same = table_digits.get(number_digits(cs[ci:cj]) or "")
+                    if same and cs[ci:cj] not in table_keys and free(ci, cj) \
+                            and not _within_symbol(cs, ci, cj, symbols):
+                        claim(_Found(ci, cj, same[1], TABLE, same[0]))
 
         # 1・2. 置換表の語と1文字違い。長い語から順に、同じ長さの語の完全一致 → 1文字違いの順に探す
         #（「山田」だけの行より先に「山田太郎」と1文字違いの「山田次郎」を見る）
@@ -400,7 +602,11 @@ class Detector:
                     continue
                 if cs[ci:cj] in self.rejected or not free(ci, cj) or _within_symbol(cs, ci, cj, symbols):
                     continue
-                claim(_Found(ci, cj, kind, PATTERN))
+                same = table_digits.get(number_digits(cs[ci:cj]) or "")
+                if same:
+                    claim(_Found(ci, cj, same[1], TABLE, same[0]))
+                else:
+                    claim(_Found(ci, cj, kind, PATTERN))
 
         # 4. 推定
         for f in (self._candidates(nt, symbols) if self.use_candidates else []):
@@ -534,6 +740,52 @@ class Detector:
                 k += 1
             pos_line += len(line)
         return out
+
+
+# --- 書き出す前の確かめ直し（PDF・Word・Excelで共通） ---
+
+def check_keys(table: ReplacementTable) -> list[tuple[str, str]]:
+    seen = {}
+    for e in table.entries:
+        k = key_of(e.real)
+        if k and k not in seen:
+            seen[k] = e.real
+    return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
+def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str],
+                           symbols: set[str]) -> list[tuple[str, int, int]]:
+    """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。
+
+    置換表の記号【…】の中だけは見ない（元の文書の【申立人 山田太郎】のような【】の中は見る）。
+    1文字の語は、隠すときと同じく「原告林」「林さん」のような形のときだけ数える。
+    英数字の語は、前後が英数字に続くときは数えない（1234567 が 91234567 の中にあっても拾わない）。
+    """
+    nt = NormText(text)
+    cs = nt.compact
+    out = []
+    for k, real in keys:
+        i = cs.find(k)
+        while i >= 0:
+            j = i + len(k)
+            if (not _within_symbol(cs, i, j, symbols) and _boundary_ok(nt, i, j)
+                    and (len(k) > 1 or _has_context(cs, i, j))):
+                s, e = nt.span_from_compact(i, j)
+                out.append((real, s, e))
+            i = cs.find(k, i + 1)
+    for kind, rx in PATTERNS:
+        for m in rx.finditer(nt.norm):
+            cr = nt.compact_range(m.start(), m.end())
+            if not cr:
+                continue
+            w = cs[cr[0]:cr[-1] + 1]
+            if kind == "電話番号" and not _phone_ok(w):
+                continue
+            if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1, symbols):
+                continue
+            s, e = nt.span_from_norm(m.start(), m.end())
+            out.append((w, s, e))
+    return out
 
 
 def names_in_filename(stem: str) -> list[str]:

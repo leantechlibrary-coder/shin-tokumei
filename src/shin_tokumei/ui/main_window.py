@@ -10,9 +10,11 @@ from PyQt6.QtWidgets import QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBox
 from .. import __version__
 from ..context import AppContext
 from ..core import applog
+from ..core.office import FILE_FILTER as OFFICE_FILTER
 from ..core.paths import is_inside_anonymized
 from . import messages
 from .settings_dialog import SettingsDialog
+from .office_window import OfficeWindow
 from .pdf_window import ModeDialog, PdfWindow, default_ocr_factory
 from .table_picker import TablePickerDialog
 
@@ -75,13 +77,17 @@ class MainWindow(QMainWindow):
     def start_feature(self, feature: str, default_case_name: str = "") -> None:
         applog.stage(f"feature_start:{_feature_code(feature)}")
         files: list[Path] = []
-        if feature == FEATURE_PDF:
-            files = [Path(f) for f in messages.open_files(self, "匿名化するPDFを選ぶ（何件でも）", "PDF (*.pdf)")]
+        if feature in (FEATURE_PDF, FEATURE_OFFICE):
+            if feature == FEATURE_PDF:
+                title, filter_, what = "匿名化するPDFを選ぶ（何件でも）", "PDF (*.pdf)", "PDF"
+            else:
+                title, filter_, what = "匿名化するファイルを選ぶ（何件でも）", OFFICE_FILTER, "ファイル"
+            files = [Path(f) for f in messages.open_files(self, title, filter_)]
             if not files:
                 return
             bad = [f for f in files if is_inside_anonymized(f)]
             if bad:
-                messages.warn(self, feature, "「匿名化済み」フォルダの中のPDFは選べません。元のPDFを選んでください。")
+                messages.warn(self, feature, f"「匿名化済み」フォルダの中の{what}は選べません。元の{what}を選んでください。")
                 return
             default_case_name = default_case_name or files[0].stem
         picker = TablePickerDialog(self.ctx, feature, default_case_name, self)
@@ -103,17 +109,25 @@ class MainWindow(QMainWindow):
                 return
             win = PdfWindow(self.ctx, table, path, files, fast=(mode.mode == ModeDialog.FAST),
                             ocr_factory=self.ocr_factory)
-            self.windows.append(win)
-            win.destroyed.connect(lambda _=None, w=win: self.windows.remove(w) if w in self.windows else None)
-            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._keep(win)
             win.start()
             return
-        # 3つの機能の中身は次の段階で作る
+        if feature == FEATURE_OFFICE and files:
+            win = OfficeWindow(self.ctx, table, path, files)
+            self._keep(win)
+            win.start()
+            return
+        # 3つ目の機能の中身は次の段階で作る
         messages.info(
             self,
             feature,
             f"置換表「{table.case_name}」を選びました。\n「{feature}」の画面は次の段階で作ります。",
         )
+
+    def _keep(self, win) -> None:
+        self.windows.append(win)
+        win.destroyed.connect(lambda _=None, w=win: self.windows.remove(w) if w in self.windows else None)
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
 
 def _feature_code(feature: str) -> str:
