@@ -42,3 +42,17 @@ def test_check_phrases(splitter):
     assert any("2回" in p for p in problems)
     assert any("代理人山田" in p for p in problems)
     assert len(problems) == 2
+
+
+def test_generated_looking_symbol_is_a_problem():
+    from shin_tokumei.core.fixed_phrases import looks_generated
+
+    for s in ("会社A", "【氏A名B】", "氏C", "名AA", "住所Ｂ", "登録番号A"):
+        assert looks_generated(s), s
+    for s in ("当事務所", "代理人ヤマダ", "会社", "A社", "代理人A1"):
+        assert not looks_generated(s), s
+    class NoSplit:
+        def split(self, name):
+            return None
+
+    assert any("同じ形" in p for p in check_phrases([FixedPhrase.make("事務所", "会社A")], splitter=NoSplit()))

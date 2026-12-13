@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
 
 from ..context import AppContext
 from ..core import applog
-from ..core.fixed_phrases import FixedPhrase, PhraseError, check_phrases, real_name_leaks
+from ..core.fixed_phrases import FixedPhrase, PhraseError, check_phrases, looks_generated, real_name_leaks
 from ..core.storage import StorageError, check_table_folder
 from . import messages
 
@@ -164,6 +164,11 @@ class SettingsDialog(QDialog):
             return
         if len({p.phrase for p in phrases}) != len(phrases):
             messages.warn(self, "設定", "同じ語句が2回登録されています。")
+            return
+        generated = [p for p in phrases if looks_generated(p.symbol)]
+        if generated:
+            names = "、".join(f"【{p.symbol}】" for p in generated)
+            messages.warn(self, "設定", f"{names} は置換表の記号（【会社A】【氏A名B】など）と同じ形なので使えません。別の文字にしてください。")
             return
         leaks = [p for p in phrases if real_name_leaks(p.symbol, phrases, splitter=self.ctx.splitter)]
         if leaks:

@@ -37,6 +37,10 @@ EXPORT_WARNING = (
 )
 
 
+class _Cancelled(Exception):
+    pass
+
+
 class TableEditorDialog(QDialog):
     def __init__(self, ctx: AppContext, table: ReplacementTable, path: Path, parent=None):
         super().__init__(parent)
@@ -108,12 +112,16 @@ class TableEditorDialog(QDialog):
         r, c = item.row(), item.column()
         try:
             if c == COL_SYMBOL:
+                if not self._confirm_shared_symbol(r, item.text()):
+                    raise _Cancelled
                 self.table.update_entry(r, symbol=item.text())
             elif c == COL_REAL:
                 self.table.update_entry(r, real=item.text())
             self.dirty = True
         except TableError as e:
             messages.warn(self, "置換表を直す", str(e))
+        except _Cancelled:
+            pass
         # 決まりに合わなかったときは元に戻し、合ったときも【】付きの形にそろえる
         e = self.table.entries[r]
         self._loading = True
@@ -122,10 +130,34 @@ class TableEditorDialog(QDialog):
         finally:
             self._loading = False
 
+    def _confirm_shared_symbol(self, row: int, text: str) -> bool:
+        """同じ種類のほかの語と同じ記号にするときは、別の書き方としてまとめてよいか聞く。"""
+        e = self.table.entries[row]
+        symbol = sym.strip_brackets(text)
+        if symbol == e.symbol:
+            return True
+        others = [o for o in self.table.same_symbol(symbol, exclude=e) if o.kind == e.kind]
+        if not others:
+            return True
+        first = self.table.canonical_real(symbol)
+        return messages.confirm(
+            self,
+            "置換表を直す",
+            f"{sym.wrap(symbol)}はすでに「{others[0].real}」の記号です。"
+            f"同じ人・会社などの別の書き方として、同じ記号にしますか？\n"
+            f"AIの文章を戻すときは「{first}」に戻ります。",
+            yes="同じ記号にする",
+        )
+
     def _on_kind_changed(self, row: int, kind: str) -> None:
         if self._loading:
             return
-        self.table.update_entry(row, kind=kind)
+        try:
+            self.table.update_entry(row, kind=kind)
+        except TableError as e:
+            messages.warn(self, "置換表を直す", str(e))
+            self.fill()
+            return
         self.dirty = True
 
     def set_cell(self, row: int, col: int, text: str) -> None:

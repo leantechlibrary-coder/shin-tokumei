@@ -113,7 +113,8 @@ def test_main_window_feature_flow(qtbot, ctx, said, monkeypatch):
 
     monkeypatch.setattr(TablePickerDialog, "exec", fake_exec)
     w.start_feature(FEATURE_RESTORE)
-    assert said["info"] and "事件A" in said["info"][0]
+    assert not said["info"] and not said["error"]
+    assert len(w.windows) == 1 and w.windows[0].table.case_name == "事件A"
 
 
 def test_editor_edit_delete_save_and_export(qtbot, ctx, said, tmp_path, splitter):
@@ -197,3 +198,66 @@ def test_settings_dialog_blocks_duplicates(qtbot, ctx, said):
     dlg.add_phrase_row("やまだ法律事務所", "当所")
     dlg.accept()
     assert said["warn"] and ctx.load_phrases() == []
+
+
+def test_settings_dialog_blocks_generated_looking_symbol(qtbot, ctx, said):
+    """置換表の振る記号と同じ形（会社A）は、事件の置換表の記号と重なるので保存しない。"""
+    dlg = SettingsDialog(ctx)
+    qtbot.addWidget(dlg)
+    dlg.add_phrase_row("やまだ法律事務所", "会社Ａ")
+    assert any("同じ形" in p for p in dlg.refresh_warnings())
+    dlg.accept()
+    assert said["warn"] and ctx.load_phrases() == []
+
+
+def test_open_for_use_refuses_fixed_symbol_already_in_table(ctx, said):
+    """前に保存したいつもの語句の記号が、事件の置換表のほかの種類の記号と同じなら使わせない。"""
+    from shin_tokumei.core.table import TableError
+
+    store = ctx.table_store()
+    table, path = store.create("事件")
+    table.add_entry("株式会社さくら商事", "会社")  # 会社A
+    store.save(table, path)
+    ctx.save_phrases([FixedPhrase.make("やまだ法律事務所", "会社A")])
+    with pytest.raises(TableError, match="いつもの語句"):
+        ctx.open_for_use(table, path)
+
+
+def test_editor_refuses_symbol_of_other_kind(qtbot, ctx, said, splitter):
+    store = ctx.table_store()
+    table, path = store.create("事件")
+    table.add_entry("株式会社さくら商事", "会社")  # 会社A
+    table.add_entry("東京都架空区一丁目", "住所")  # 住所A
+    dlg = TableEditorDialog(ctx, table, path)
+    qtbot.addWidget(dlg)
+    dlg.set_cell(1, 0, "会社A")
+    assert said["warn"] and table.entries[1].symbol == "住所A"
+    assert dlg.grid.item(1, 0).text() == "【住所A】"
+
+
+def test_editor_asks_before_sharing_symbol_of_same_kind(qtbot, ctx, said):
+    store = ctx.table_store()
+    table, path = store.create("事件")
+    table.add_entry("株式会社さくら商事", "会社")  # 会社A
+    table.add_entry("さくら商事", "会社")  # 会社B
+    dlg = TableEditorDialog(ctx, table, path)
+    qtbot.addWidget(dlg)
+    said["answers"].append(False)  # やめる
+    dlg.set_cell(1, 0, "会社A")
+    assert said["confirm"] and table.entries[1].symbol == "会社B"
+    said["answers"].append(True)  # 別の書き方として同じ記号にする
+    dlg.set_cell(1, 0, "会社A")
+    assert table.entries[1].symbol == "会社A"
+    assert "株式会社さくら商事" in said["confirm"][-1]
+
+
+def test_editor_refuses_kind_change_that_makes_overlap(qtbot, ctx, said):
+    store = ctx.table_store()
+    table, path = store.create("事件")
+    table.add_entry("株式会社さくら商事", "会社")
+    table.add_variant("株式会社さくら商亊", "株式会社さくら商事")  # 同じ記号の別表記
+    dlg = TableEditorDialog(ctx, table, path)
+    qtbot.addWidget(dlg)
+    dlg.grid.cellWidget(1, 2).setCurrentText("住所")
+    assert said["warn"] and table.entries[1].kind == "会社"
+    assert dlg.grid.cellWidget(1, 2).currentText() == "会社"

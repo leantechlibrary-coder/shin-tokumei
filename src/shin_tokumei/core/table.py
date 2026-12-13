@@ -100,6 +100,26 @@ class ReplacementTable:
                 return e.real
         return None
 
+    def same_symbol(self, symbol: str, exclude: "Entry | None" = None) -> list[Entry]:
+        """同じ記号を使っているほかの行（読み違いの別表記など）。"""
+        return [e for e in self.entries if e.symbol == symbol and e is not exclude]
+
+    def conflicting_symbols(self) -> set[str]:
+        """別の種類の語に同じ記号が使われているもの。戻すときに取り違えるので戻さない。"""
+        kinds: dict[str, set[str]] = {}
+        for e in self.entries:
+            kinds.setdefault(e.symbol, set()).add(e.kind)
+        return {s for s, k in kinds.items() if len(k) > 1}
+
+    def _check_symbol(self, symbol: str, kind: str, exclude: "Entry | None" = None) -> None:
+        """同じ記号を別の種類の語に使わせない（同じ種類なら別表記として認める）。"""
+        for other in self.same_symbol(symbol, exclude):
+            if other.kind != kind:
+                raise TableError(
+                    f"【{symbol}】はすでに「{other.real}」（{other.kind}）の記号です。"
+                    "同じ記号を別の種類の語に使うと、AIの文章を戻すときに取り違えます。"
+                )
+
     # ---- 連番 ---------------------------------------------------------
 
     def _max_number(self, pick) -> int:
@@ -147,6 +167,7 @@ class ReplacementTable:
             raise TableError(f"記号の形が正しくありません: {symbol}")
         if self.find(real) is not None:
             raise TableError(f"「{real}」はすでに置換表にあります。")
+        self._check_symbol(symbol, kind)
         e = Entry(symbol, real, kind)
         self.entries.append(e)
         self.touch()
@@ -216,11 +237,15 @@ class ReplacementTable:
         """
         for p in phrases:
             e = self.find(p.phrase)
-            if e is None:
-                self._append(p.symbol, p.phrase, KIND_FIXED)
-            elif e.kind == KIND_FIXED and e.symbol != p.symbol:
-                e.symbol = p.symbol
-                self.touch()
+            try:
+                if e is None:
+                    self._append(p.symbol, p.phrase, KIND_FIXED)
+                elif e.kind == KIND_FIXED and e.symbol != p.symbol:
+                    self._check_symbol(p.symbol, KIND_FIXED, exclude=e)
+                    e.symbol = p.symbol
+                    self.touch()
+            except TableError as err:
+                raise TableError(f"いつもの語句の置き換え後の文字を変えてください。{err}") from err
 
     # ---- 直す・消す ---------------------------------------------------
 
@@ -239,6 +264,7 @@ class ReplacementTable:
                 raise TableError(f"「{real}」はすでに置換表にあります。")
         if kind is not None and kind not in KINDS:
             raise TableError(f"知らない種類です: {kind}")
+        self._check_symbol(symbol if symbol is not None else e.symbol, kind if kind is not None else e.kind, exclude=e)
         if symbol is not None:
             e.symbol = symbol
         if real is not None:

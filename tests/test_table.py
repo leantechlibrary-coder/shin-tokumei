@@ -1,7 +1,7 @@
 import pytest
 
 from shin_tokumei.core.fixed_phrases import FixedPhrase
-from shin_tokumei.core.table import KIND_FIXED, ReplacementTable, TableError
+from shin_tokumei.core.table import KIND_FIXED, Entry, ReplacementTable, TableError
 
 
 def rows(t):
@@ -131,3 +131,29 @@ def test_from_dict_rejects_garbage():
         ReplacementTable.from_dict({"entries": []})
     with pytest.raises(TableError):
         ReplacementTable.from_dict({"case_name": "x", "entries": [{"symbol": 1}]})
+
+
+def test_same_symbol_for_other_kind_is_refused():
+    """別の種類の語に同じ記号を使うと、AIの文章を戻すときに取り違えるので止める。"""
+    t = ReplacementTable("架空")
+    t.add_entry("株式会社さくら商事", "会社")  # 会社A
+    a = t.add_entry("東京都架空区一丁目", "住所")  # 住所A
+    with pytest.raises(TableError, match="会社A"):
+        t.update_entry(t.entries.index(a), symbol="会社A")
+    with pytest.raises(TableError, match="いつもの語句"):
+        t.merge_fixed_phrases([FixedPhrase.make("やまだ法律事務所", "会社A")])
+    assert t.conflicting_symbols() == set()
+    # 同じ種類なら別表記として同じ記号にできる
+    b = t.add_entry("さくら商事", "会社")
+    t.update_entry(t.entries.index(b), symbol="会社A")
+    assert t.conflicting_symbols() == set()
+    # 別表記の片方だけ種類を変えると重なるので止める
+    with pytest.raises(TableError):
+        t.update_entry(t.entries.index(b), kind="住所")
+
+
+def test_conflicting_symbols_in_old_tables():
+    t = ReplacementTable("架空")
+    t.add_entry("株式会社さくら商事", "会社")
+    t.entries.append(Entry("会社A", "やまだ法律事務所", "いつもの語句"))  # 前に保存された表など
+    assert t.conflicting_symbols() == {"会社A"}
