@@ -106,7 +106,7 @@ def test_docx_read_shows_text_in_order_with_places(tmp_path):
     p = tmp_path / "陳述書.docx"
     p.write_bytes(make_docx())
     doc = read_office(p)
-    texts = [(u.where, u.text) for u in doc.units]
+    texts = [(u.where, u.text) for u in doc.units if u.shown]
     assert ("本文", f"原告 {NAME} は、") == texts[0]
     assert ("ヘッダー", f"ヘッダー {NAME}") in texts
     assert ("脚注", f"脚注 {NAME}") in texts
@@ -114,19 +114,40 @@ def test_docx_read_shows_text_in_order_with_places(tmp_path):
     assert p.read_bytes() == make_docx()  # 元のファイルは変えない
 
 
-def test_docx_images_and_other_embeddings_are_warned(tmp_path):
-    data = make_docx()
+def _with_parts(data: bytes, extra: dict[str, bytes | str]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(data)) as zin, zipfile.ZipFile(buf, "w") as zout:
         for i in zin.infolist():
-            zout.writestr(i, zin.read(i))
-        zout.writestr("word/media/image1.png", b"\x89PNG fake")
-        zout.writestr("word/embeddings/oleObject1.bin", b"ole")
+            if i.filename not in extra:
+                zout.writestr(i, zin.read(i))
+        for name, b in extra.items():
+            zout.writestr(name, b.encode("utf-8") if isinstance(b, str) else b)
+    return buf.getvalue()
+
+
+def test_docx_images_are_warned(tmp_path):
     p = tmp_path / "a.docx"
-    p.write_bytes(buf.getvalue())
+    p.write_bytes(_with_parts(make_docx(), {"word/media/image1.png": b"\x89PNG fake"}))
     doc = read_office(p)
     assert any("画像" in w for w in doc.warnings)
-    assert any("埋め込まれた" in w for w in doc.warnings)
+
+
+@pytest.mark.parametrize("part,what", [
+    ("word/embeddings/oleObject1.bin", "埋め込み"),
+    ("word/afchunk.htm", "HTML"),
+    ("word/vbaProject.bin", "マクロ"),
+    ("word/activeX/activeX1.bin", "ActiveX"),
+    ("word/unknown.dat", "dat"),
+])
+def test_docx_parts_that_cannot_be_checked_are_refused(tmp_path, part, what):
+    """中を確かめられない部品があるファイルは、読み込むときに止める（そのまま書き出さない）。"""
+    p = tmp_path / "a.docx"
+    p.write_bytes(_with_parts(make_docx(), {part: f"<html>{NAME}</html>".encode()}))
+    with pytest.raises(OfficeError, match=what):
+        read_office(p)
+    with pytest.raises(OfficeError):
+        anonymize("docx", p.read_bytes(), table())
+    assert any(lo.where == "確かめられない部品" for lo in find_leftovers("docx", p.read_bytes(), table()))
 
 
 # --- Excel ---
@@ -278,7 +299,9 @@ def test_export_names_file_and_never_overwrites(tmp_path, splitter):
     office_anon.load(s, job)
     out_dir = office_anon.default_output_dir(src)
     r1 = office_anon.export(job, s.table, out_dir, s.rejected)
-    r2 = office_anon.export(job, s.table, out_dir, s.rejected)
+    other = office_anon.OfficeJob(src)  # 別に読み込んだもの（前の書き出しとは関係ない）は上書きしない
+    office_anon.load(s, other)
+    r2 = office_anon.export(other, s.table, out_dir, s.rejected)
     assert r1.output.name == "氏A名A_陳述書.docx"
     assert r2.output.name == "氏A名A_陳述書(2).docx"
     assert r1.output.parent.name == "匿名化済み"
@@ -324,6 +347,8 @@ def test_no_fuzzy_matches_for_office_files(tmp_path, splitter):
     s = office_anon.new_session(table(), splitter)
     job = office_anon.OfficeJob(src)
     office_anon.load(s, job)
+    assert job.doc is not None and job.error is None
+    assert job.count("table") == 1
     assert job.count("fuzzy") == 0
 
 

@@ -249,6 +249,8 @@ class OfficeWindow(QWidget):
         parts = []
         last_where = None
         for u in job.doc.units:
+            if not u.shown:
+                continue  # 位置の数字や文書の情報など、見ても仕方のない文字（調べてはいる）
             spans = preview_spans(self.session, job, u.index)
             body = "".join(_span_html(s) for s in spans).replace("\n", "<br>")
             where = "" if u.where == last_where else f'<span style="color:#888;">［{html.escape(u.where)}］</span><br>'
@@ -502,7 +504,13 @@ class FinishedDialog(QDialog):
         label.setWordWrap(True)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(label)
-        warned = sorted({w for j in jobs for w in j.warnings})
+        replaced = [j for j in jobs if j.replaced]
+        if replaced:
+            r = QLabel("前に書き出したファイルは、新しく書き出したものに置き換えました（古いほうは残していません）：\n"
+                       + "\n".join(f"・{j.replaced.name}" for j in replaced))
+            r.setWordWrap(True)
+            lay.addWidget(r)
+        warned = sorted({w for j in jobs for w in j.warnings} | {n for j in jobs for n in j.notes})
         if warned:
             w = QLabel("\n".join(warned))
             w.setWordWrap(True)

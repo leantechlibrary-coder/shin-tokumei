@@ -1,21 +1,23 @@
 """Word（.docx）・Excel（.xlsx）・テキスト（.txt）・CSV の読み取りと置換。
 
 決まり（仕様書「4. Word・Excel・その他を匿名化」「8. 安全と堅牢さ」）:
-- 見つけ方はPDFと同じ（detect.py）。OCRは使わないので1文字違いは拾わない。
+- 見つけ方はPDFと同じ（detect.py）。OCRは使わないので1文字違いは拾わない（異体字の違いは detect.py でそろえる）。
 - WordとExcelは、ファイルの中のXMLを直接読み書きする（python-docx や openpyxl は通さない）。
   開いたまま保存すると、グラフ・ピボット・テキストボックスなどが落ちたり、隠れた場所を見落としたりするため。
-- 読むときと書くときは同じ1つの手順（_walk）を通る。画面に出した文字と、置き換える文字が必ずそろう。
-- 置き換える場所：本文、ヘッダー・フッター、脚注・文末脚注、テキストボックス、図形・グラフの文字、
-  代替テキスト、フィールド、リンク先、コンテンツコントロールの名前、Excelのセル・数式・シート名・
-  ヘッダー・フッター・入力規則・テーブルの列名・ピボットに残る元データ・外部リンク。
+- 読むときと書くときは同じ1つの手順（_ooxml）を通る。画面に出した文字と、置き換える文字が必ずそろう。
+  書き出す前の確かめ直しも、同じ手順で同じまとまり（段落・フィールド・セル・CSVの1行）を作って調べる。
+- 置き換える場所：本文、ヘッダー・フッター、脚注・文末脚注、テキストボックス、図形・グラフ・ワードアートの文字、
+  代替テキスト、フィールド、リンク先、コンテンツコントロールの名前、Excelのセル・数式・シート名・名前の定義・
+  ヘッダー・フッター・入力規則・テーブルの名前と列名・ピボットに残る元データ・外部リンク・表示形式の文字。
 - 消すもの：コメント（Excelのメモ・スレッド形式のコメントも）、変更履歴（Wordの変更履歴、Excelの共有ブックの履歴）、
-  縮小版の画像、ユーザー設定の文書プロパティ、ふりがな（Excelの読みがなに名前の読みが残るため）、
-  文書変数、添付テンプレートのパス、ファイルの保存場所のパス。
+  縮小版の画像、ユーザー設定の文書プロパティ、ふりがな・ルビ（読みに名前が残るため）、文書変数、
+  添付テンプレートのパス、ファイルの保存場所のパス、プリンターの設定、XMLの中のコメント。
 - 空にするもの：作成者・最終更新者・タイトル・件名・キーワード・説明・会社名・管理者など。
-- 埋め込まれた Word・Excel（グラフの元データなど）は、中も同じように置き換える。
-  そのほかの埋め込みと画像は文字として調べられないので、警告を出す。
-- 書き出す前に、出来上がったファイルのXMLを全部（文字と属性、部品の名前）見直し、置換表の語や番号が
-  残っていれば書き出さない（find_leftovers）。
+- 埋め込まれた Word・Excel（グラフの元データなど）は、中も同じように置き換える。画像は警告を出す。
+- 中の文字を確かめられない部品（取り込まれたHTML、データモデル、マクロ、古い形式の埋め込みなど）があるファイルは
+  扱わない（読み込むときに止めて、理由を出す）。
+- 書き出す前に、出来上がったファイルを部品ごと（文字・属性・部品の名前・図のEMF）と、置き換えと同じまとまりごとに
+  見直し、置換表の語や番号が残っていれば書き出さない（find_leftovers）。
 """
 
 from __future__ import annotations
@@ -24,9 +26,12 @@ import codecs
 import io
 import posixpath
 import re
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import quote, unquote_to_bytes
 
 from .detect import TABLE, Detector, check_keys, find_leftovers_in_text, key_of, known_symbols
 from .symbols import wrap
@@ -52,6 +57,7 @@ XML_NS = "http://www.w3.org/XML/1998/namespace"
 CP = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
 DC = "http://purl.org/dc/elements/1.1/"
 EP = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
+VML = "urn:schemas-microsoft-com:vml"
 
 
 def q(ns: str, name: str) -> str:
@@ -68,11 +74,12 @@ class OfficeError(Exception):
 
 @dataclass
 class Unit:
-    """画面に出し、調べる文字のひとまとまり（段落・セル・シート名など）。"""
+    """調べる文字のひとまとまり（段落・セル・シート名など）。shown=False は画面に出さない（調べはする）。"""
 
     index: int
     where: str
     text: str
+    shown: bool = True
 
 
 @dataclass
@@ -84,7 +91,7 @@ class OfficeDoc:
 
     @property
     def pages(self) -> list[Unit]:
-        """PDFと同じ確認の仕組み（pdf_anon.AnonSession）で調べるための別名。"""
+        """PDFと同じ確認の仕組み（pdf_anon.AnonSession）で調べるための別名。画面に出さない文字も調べる。"""
         return self.units
 
 
@@ -95,10 +102,77 @@ class OfficeLeftover:
 
 
 # ---------------------------------------------------------------------------
+# 番号（数値のセル・ハイフンのない電話番号）
+# ---------------------------------------------------------------------------
+
+_NUMERIC_KEY = re.compile(r"[〒+]?[0-9\-().]+")
+_DIGIT_RUN = re.compile(r"[0-9０-９]+")
+MIN_NUMBER_DIGITS = 4
+
+
+def numeric_value(text: str | None) -> str | None:
+    """数値として書かれた文字（123456、1.23456E5、0123456）を、先頭の0を落とした整数の数字にする。"""
+    t = (text or "").strip()
+    if not t or len(t) > 40:
+        return None
+    try:
+        d = Decimal(t)
+    except InvalidOperation:
+        return None
+    if not d.is_finite() or abs(d.adjusted()) > 30 or d != d.to_integral_value():
+        return None
+    return str(abs(int(d))).lstrip("0") or "0"
+
+
+class NumberKeys:
+    """置換表の番号（電話番号・口座番号・郵便番号など）を、数字だけの形で持つ。
+
+    - digits: 区切りを除いた数字（03-1234-5678 → 0312345678）。文の中のハイフンのない番号（tel: のリンクなど）用。
+    - values: さらに先頭の0を落とした形。数値のセル（先頭の0が消える、1.23E6 の形になる）用。
+    """
+
+    def __init__(self, table: ReplacementTable):
+        self.digits: dict[str, str] = {}
+        self.values: dict[str, str] = {}
+        for e in table.entries:
+            k = key_of(e.real)
+            if not _NUMERIC_KEY.fullmatch(k):
+                continue
+            d = re.sub(r"\D", "", k)
+            v = d.lstrip("0")
+            if len(v) < MIN_NUMBER_DIGITS:
+                continue
+            self.digits.setdefault(d, e.symbol)
+            self.values.setdefault(v, e.symbol)
+
+    def value(self, text: str | None) -> str | None:
+        v = numeric_value(text)
+        return self.values.get(v) if v else None
+
+    def runs(self, text: str) -> list[tuple[int, int, str]]:
+        """文の中の数字の並び（前後が数字でないもの）で、置換表の番号の数字と同じもの：(始め, 終わり, 記号)。"""
+        out = []
+        for m in _DIGIT_RUN.finditer(text):
+            d = unicodedata.normalize("NFKC", m.group())
+            sym = self.digits.get(d)
+            if sym:
+                out.append((m.start(), m.end(), sym))
+        return out
+
+
+# ---------------------------------------------------------------------------
 # 置き換え方
 # ---------------------------------------------------------------------------
 
 Edits = list[tuple[int, int, str]]
+
+
+def bare(symbol: str) -> str:
+    """名前（Excelの名前の定義・テーブル名、Wordのしおり）に使う形。【】を付けず、使えない字は _ にする。"""
+    s = "".join(c if (c.isalnum() or c in "_.") else "_" for c in symbol)
+    if not s or s[0].isdigit() or s[0] == ".":
+        s = "_" + s
+    return s
 
 
 class Replacer:
@@ -107,16 +181,24 @@ class Replacer:
     def __init__(self, table: ReplacementTable, rejected: set[str] = frozenset()):
         self.table = table
         self.det = Detector(table, set(rejected), use_fuzzy=False, use_candidates=False)
-        self.digit_keys = {key_of(e.real): e.symbol for e in table.entries if key_of(e.real).isdigit()}
+        self.numbers = NumberKeys(table)
 
-    def edits(self, text: str) -> Edits:
+    def matches(self, text: str) -> list[tuple[int, int, str]]:
+        """(始め, 終わり, 記号)。置換表の語と、ハイフンのない番号。重なったら置換表の語を先にとる。"""
         if not text or not text.strip():
             return []
-        return [(h.start, h.end, wrap(h.symbol)) for h in self.det.detect(text) if h.status == TABLE and h.symbol]
+        out = [(h.start, h.end, h.symbol) for h in self.det.detect(text) if h.status == TABLE and h.symbol]
+        for s, e, sym in self.numbers.runs(text):
+            if not any(s < b and a < e for a, b, _ in out):
+                out.append((s, e, sym))
+        return sorted(out)
 
-    def number(self, value: str) -> str | None:
-        """数値のセルが置換表の番号とぴったり同じなら、その記号。"""
-        sym = self.digit_keys.get(value.strip())
+    def edits(self, text: str, as_name: bool = False) -> Edits:
+        return [(s, e, bare(sym) if as_name else wrap(sym)) for s, e, sym in self.matches(text)]
+
+    def number(self, value: str | None) -> str | None:
+        """数値のセルが置換表の番号と同じ数なら、その記号（【】付き）。"""
+        sym = self.numbers.value(value)
         return wrap(sym) if sym else None
 
 
@@ -126,10 +208,13 @@ def apply_edits(text: str, edits: Edits) -> str:
     return text
 
 
+# --- 数式 ---
+
 _SHEET_REF = re.compile(r"(?<!['A-Za-z0-9_.])([^\s'\"=+\-*/,;(){}&!:<>^%]*【[^'\"!]*?)!")
-
-
 _STRING_LITERAL = re.compile(r'("(?:[^"]|"")*")')
+_CONCAT_RUN = re.compile(r'"(?:[^"]|"")*"(?:\s*&\s*"(?:[^"]|"")*")+')
+_LITERAL_IN_RUN = re.compile(r'"((?:[^"]|"")*)"')
+_IDENT_STOP = set(" \t\r\n+-*/^&=<>,;(){}!:%[]'\"")
 
 
 def fix_formula(text: str) -> str:
@@ -140,83 +225,230 @@ def fix_formula(text: str) -> str:
     return "".join(parts)
 
 
+def concat_runs(formula: str) -> list[tuple[int, int, str]]:
+    """"新宿区西"&"新宿二丁目" のように & でつないだ文字列：(始め, 終わり, つないだ中身)。"""
+    out = []
+    for m in _CONCAT_RUN.finditer(formula):
+        inner = "".join(x.replace('""', '"') for x in _LITERAL_IN_RUN.findall(m.group()))
+        out.append((m.start(), m.end(), inner))
+    return out
+
+
+def _quote_literal(text: str) -> str:
+    return '"' + text.replace('"', '""') + '"'
+
+
+def _replace_formula_code(code: str, replacer: Replacer) -> str:
+    """数式の "..." の外。シート名（!の前、'…'の中）と列名（[…]の中）は【】付き、ほかの名前（名前の定義・
+    テーブル名）は【】なしの形にする（名前の定義やテーブル名を同じ形に変えるので、参照がそろう）。"""
+    ms = replacer.matches(code)
+    if not ms:
+        return code
+    edits: Edits = []
+    for s, e, sym in ms:
+        before = code[:s]
+        in_quote = before.count("'") % 2 == 1
+        in_bracket = before.count("[") > before.count("]")
+        j = e
+        while j < len(code) and code[j] not in _IDENT_STOP:
+            j += 1
+        sheet = j < len(code) and code[j] == "!"
+        edits.append((s, e, wrap(sym) if (in_quote or in_bracket or sheet) else bare(sym)))
+    return fix_formula(apply_edits(code, edits))
+
+
+def replace_formula(text: str, replacer: Replacer) -> str:
+    # 1. & でつないだ文字列は、つないで調べる（置き換えるときは1つの文字列にまとめる）
+    runs = concat_runs(text)
+    for s, e, inner in reversed(runs):
+        ed = replacer.edits(inner)
+        if ed:
+            text = text[:s] + _quote_literal(apply_edits(inner, ed)) + text[e:]
+    # 2. 文字列とそれ以外に分けて置き換える
+    parts = _STRING_LITERAL.split(text)
+    for i, p in enumerate(parts):
+        if i % 2:
+            inner = p[1:-1].replace('""', '"')
+            ed = replacer.edits(inner)
+            if ed:
+                parts[i] = _quote_literal(apply_edits(inner, ed))
+        else:
+            parts[i] = _replace_formula_code(p, replacer)
+    return "".join(parts)
+
+
 class Sink:
-    """_walk が文字を渡す先。読むときは集め、書くときは置き換えを返す。"""
+    """_ooxml が文字を渡す先。読むときは集め、書くときは置き換えを返す。"""
 
     def __init__(self, replacer: Replacer | None = None):
         self.replacer = replacer
         self.units: list[Unit] = []
         self.warnings: list[str] = []
+        self.notes: list[str] = []  # 書いたときに知らせること（数値のセルを文字にした、など）
         self.recalc = False  # Excelに開いたとき計算し直してもらう
 
     @property
     def writing(self) -> bool:
         return self.replacer is not None
 
-    def text(self, where: str, text: str, show: bool = True) -> Edits:
-        """show=False の文字は画面に出さない（置き換えはする）。アプリの版のような、見ても仕方のない文字。"""
+    def text(self, where: str, text: str, show: bool = True, as_name: bool = False) -> Edits:
+        """読むときは集め（show=False は画面に出さないが調べる）、書くときは置き換えを返す。"""
         if not text or not text.strip():
             return []
         if self.replacer is None:
-            if show:
-                self.units.append(Unit(len(self.units), where, text))
+            self.units.append(Unit(len(self.units), where, text, show))
             return []
-        return self.replacer.edits(text)
+        return self.replacer.edits(text, as_name)
 
-    def string(self, where: str, value: str | None, formula: bool = False, show: bool = True) -> str | None:
+    def string(self, where: str, value: str | None, formula: bool = False, show: bool = True,
+               as_name: bool = False) -> str | None:
         """1つの文字列（属性・1つの要素の文字）。書くときは置き換えた文字を返す。"""
-        if not value:
+        if not value or not value.strip():
             return value
-        edits = self.text(where, value, show)
-        if not edits:
+        if formula:
+            return self.formula(where, value, show)
+        edits = self.text(where, value, show, as_name)
+        return apply_edits(value, edits) if edits else value
+
+    def formula(self, where: str, value: str | None, show: bool = True) -> str | None:
+        if not value or not value.strip():
             return value
-        out = apply_edits(value, edits)
-        return fix_formula(out) if formula else out
+        if self.replacer is None:
+            self.text(where, value, show)
+            for _s, _e, inner in concat_runs(value):
+                self.text(where, inner, show=False)
+            return value
+        return replace_formula(value, self.replacer)
 
     def warn(self, msg: str) -> None:
         if msg not in self.warnings:
             self.warnings.append(msg)
+
+    def note(self, msg: str) -> None:
+        if msg not in self.notes:
+            self.notes.append(msg)
 
 
 # ---------------------------------------------------------------------------
 # テキスト・CSV
 # ---------------------------------------------------------------------------
 
+_JIS_ESCAPES = (b"\x1b$B", b"\x1b$@", b"\x1b(J", b"\x1b(I", b"\x1b$(D", b"\x1b$(Q", b"\x1b$(O")
+
+
+def _odd_chars(text: str) -> int:
+    """文字コードの見分け用：半角カナ・外字・割り当てのない字の数（多いほど読み違いらしい）。"""
+    n = 0
+    for c in text:
+        o = ord(c)
+        if 0xFF61 <= o <= 0xFF9F or 0xE000 <= o <= 0xF8FF or unicodedata.category(c) in ("Cn", "Co"):
+            n += 1
+    return n
+
+
 def _decode(data: bytes) -> tuple[str, str, bytes]:
-    """(文字, 文字コード, BOM)。BOMのないUTF-8、だめならShift_JIS（cp932）とみる。"""
+    """(文字, 文字コード, BOM)。BOM → JIS（ISO-2022-JP）→ UTF-8 → Shift_JIS（cp932）か EUC-JP の順にみる。"""
     for bom, enc in ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
         if data.startswith(bom):
             try:
                 return data[len(bom):].decode(enc), enc, bom
             except UnicodeDecodeError as e:
                 raise OfficeError("文字コードを読み取れませんでした。") from e
-    for enc in ("utf-8", "cp932"):
+    if b"\x1b" in data:
+        # JISは7ビットの文字だけなので、UTF-8としても読めてしまう。先に見る
+        if any(esc in data for esc in _JIS_ESCAPES):
+            for enc in ("iso2022_jp_ext", "iso2022_jp_2004", "iso2022_jp_3"):
+                try:
+                    return data.decode(enc), enc, b""
+                except UnicodeDecodeError:
+                    continue
+        raise OfficeError("文字コードを読み取れませんでした（制御文字が入っています）。"
+                          "UTF-8 か Shift_JIS で保存し直してから選んでください。")
+    try:
+        return data.decode("utf-8"), "utf-8", b""
+    except UnicodeDecodeError:
+        pass
+    found = []
+    for enc in ("cp932", "euc_jp"):
         try:
-            return data.decode(enc), enc, b""
+            found.append((data.decode(enc), enc))
         except UnicodeDecodeError:
             continue
-    raise OfficeError("文字コードを読み取れませんでした（UTF-8 と Shift_JIS のどちらでもありません）。")
+    if not found:
+        raise OfficeError("文字コードを読み取れませんでした（UTF-8・Shift_JIS・EUC-JP・JIS のどれでもありません）。")
+    text, enc = min(found, key=lambda te: _odd_chars(te[0]))  # 同じ数なら Shift_JIS
+    return text, enc, b""
 
 
-def _process_text(data: bytes, sink: Sink) -> bytes:
-    text, enc, bom = _decode(data)
-    lines = text.splitlines(keepends=True)
+def _text_spans(text: str, kind: str) -> list[tuple[int, int, int]]:
+    """まとまり（テキストは1行、CSVは1件。"…" の中の改行はつなぐ）：(始め, 本文の終わり, 改行の終わり)。"""
+    if kind != "csv":
+        out = []
+        pos = 0
+        for line in text.splitlines(keepends=True):
+            body = line.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85  ")
+            out.append((pos, pos + len(body), pos + len(line)))
+            pos += len(line)
+        return out
     out = []
-    for n, line in enumerate(lines, 1):
-        body = line.rstrip("\r\n")
-        end = line[len(body):]
-        out.append((sink.string(f"{n}行目", body) or "") + end)
+    start = 0
+    in_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            in_quote = not in_quote
+        elif not in_quote and c in "\r\n":
+            end = i
+            if c == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 1
+            out.append((start, end, i + 1))
+            start = i + 1
+        i += 1
+    if start < n:
+        out.append((start, n, n))
+    return out
+
+
+def _numbered(text: str, kind: str):
+    """(行の番号, 始め, 本文の終わり, 改行の終わり)。"""
+    line = 1
+    for s, e, end in _text_spans(text, kind):
+        yield line, s, e, end
+        br = text[s:end]
+        line += br.count("\n") or br.count("\r") or 1
+
+
+def text_units(text: str, kind: str) -> list[tuple[str, str]]:
+    """(場所, 文字)。場所は始まりの行の番号。"""
+    return [(f"{n}行目", text[s:e]) for n, s, e, _end in _numbered(text, kind)]
+
+
+def _process_text(data: bytes, sink: Sink, kind: str) -> bytes:
+    text, enc, bom = _decode(data)
+    out = []
+    for n, s, e, end in _numbered(text, kind):
+        out.append((sink.string(f"{n}行目", text[s:e]) or "") + text[e:end])
     if not sink.writing:
         return data
     try:
         return bom + "".join(out).encode(enc)
     except UnicodeEncodeError as e:
-        raise OfficeError("置き換えた記号を元の文字コード（Shift_JIS）で書けませんでした。") from e
+        raise OfficeError("置き換えた記号を元の文字コード（Shift_JIS など）で書けませんでした。") from e
 
 
 # ---------------------------------------------------------------------------
 # ZIP（WordとExcelの入れ物）
 # ---------------------------------------------------------------------------
+
+_XML_EXT = (".xml", ".rels", ".vml")
+_IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".emf", ".wmf", ".jfif", ".webp",
+              ".emz", ".wmz", ".ico", ".wdp", ".jxr")
+_METAFILE_EXT = (".emf", ".wmf")
+_FONT_EXT = (".odttf", ".ttf", ".otf", ".fntdata")
+_OFFICE_EMBED_EXT = (".docx", ".xlsx", ".docm", ".xlsm")
+
 
 class Package:
     def __init__(self, data: bytes):
@@ -240,9 +472,18 @@ class Package:
                 self.parts[i.filename] = zf.read(i)
         except Exception as e:
             raise OfficeError("ファイルの中身を読めませんでした。壊れているかもしれません。") from e
-        if "[Content_Types].xml" not in self.parts:
+        self._lower = {n.lower(): n for n in self.names}
+        if self.find("[Content_Types].xml") is None:
             raise OfficeError("WordやExcelのファイルではないようです。")
         self._xml: dict[str, object] = {}
+        self._types = self._content_types()
+
+    def find(self, name: str) -> str | None:
+        """部品の名前（大文字と小文字は区別しない。ZIPの中の名前の決まり）。"""
+        if name in self.parts:
+            return name
+        n = self._lower.get(name.lower())
+        return n if n in self.parts else None
 
     # --- XML ---
 
@@ -250,15 +491,49 @@ class Package:
         if name not in self._xml:
             from lxml import etree
 
-            parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True, remove_blank_text=False)
+            # XMLの中のコメントと処理命令は読むときに外す（「山<!-- -->田」は Word では「山田」と読まれるので、
+            # 外して文字をつなげてから調べる）
+            parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True, remove_blank_text=False,
+                                     remove_comments=True, remove_pis=True)
             try:
                 self._xml[name] = etree.fromstring(self.parts[name], parser)
             except etree.XMLSyntaxError as e:
                 raise OfficeError("ファイルの中身（XML）が壊れています。") from e
         return self._xml[name]
 
+    def _content_types(self) -> tuple[dict[str, str], dict[str, str]]:
+        defaults, overrides = {}, {}
+        try:
+            root = self.xml(self.find("[Content_Types].xml"))
+        except OfficeError:
+            return defaults, overrides
+        for el in root:
+            if local(el.tag) == "Default":
+                defaults[el.get("Extension", "").lower()] = el.get("ContentType", "")
+            elif local(el.tag) == "Override":
+                overrides[el.get("PartName", "").lstrip("/").lower()] = el.get("ContentType", "")
+        return defaults, overrides
+
+    def content_type(self, name: str) -> str:
+        defaults, overrides = self._types
+        low = name.lower()
+        if low in overrides:
+            return overrides[low]
+        return defaults.get(posixpath.splitext(low)[1].lstrip("."), "")
+
     def is_xml(self, name: str) -> bool:
-        return name.endswith((".xml", ".rels", ".vml")) and name in self.parts
+        """XMLの部品か（拡張子の大文字・小文字は問わない。種類の登録がXMLならそれも）。"""
+        if name not in self.parts:
+            return False
+        if name.lower().endswith(_XML_EXT):
+            return True
+        ct = self.content_type(name).lower()
+        return ct.endswith("xml") and not ct.startswith("image/")
+
+    def xml_parts(self) -> list[str]:
+        """関係（.rels）とVMLを除いたXMLの部品。"""
+        return [n for n in list(self.parts) if self.is_xml(n) and not n.lower().endswith((".rels", ".vml"))
+                and n.lower() != "[content_types].xml"]
 
     def to_bytes(self) -> bytes:
         from lxml import etree
@@ -284,12 +559,14 @@ class Package:
 
     def rels(self, part: str) -> list[tuple[object, str, str, str]]:
         """(要素, 種類の末尾, 行き先の部品名か外のURL, TargetMode)。"""
-        rn = self.rels_name(part)
-        if rn not in self.parts:
+        rn = self.find(self.rels_name(part))
+        if rn is None:
             return []
         out = []
         base = posixpath.dirname(part)
         for r in self.xml(rn):
+            if not isinstance(r.tag, str):
+                continue
             t = r.get("Target", "")
             mode = r.get("TargetMode", "")
             typ = r.get("Type", "").rsplit("/", 1)[-1]
@@ -297,36 +574,42 @@ class Package:
                 out.append((r, typ, t, mode))
             else:
                 target = t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(base, t))
-                out.append((r, typ, target, mode))
+                out.append((r, typ, self.find(target) or target, mode))
         return out
 
     def related(self, part: str, typ: str) -> list[str]:
-        return [t for _r, ty, t, m in self.rels(part) if ty == typ and m != "External" and t in self.parts]
+        return [t for _r, ty, t, m in self.rels(part) if ty.lower() == typ.lower() and m != "External" and t in self.parts]
 
-    def remove_part(self, name: str) -> None:
-        """部品を消し、指している関係と、種類の登録も消す。"""
+    def rels_parts(self) -> list[str]:
+        return [n for n in list(self.parts) if n.lower().endswith(".rels")]
+
+    def remove_part(self, name: str) -> list[tuple[str, str]]:
+        """部品を消し、指している関係と、種類の登録も消す。消した関係の (元の部品, Id) を返す。"""
+        removed: list[tuple[str, str]] = []
         if name not in self.parts:
-            return
+            return removed
         del self.parts[name]
         self._xml.pop(name, None)
-        rn = self.rels_name(name)
-        if rn in self.parts:
+        rn = self.find(self.rels_name(name))
+        if rn is not None:
             del self.parts[rn]
             self._xml.pop(rn, None)
-        for p in [n for n in self.parts if n.endswith(".rels")]:
+        for p in self.rels_parts():
             src = self._rels_source(p)
             for r, _typ, target, mode in self.rels(src):
                 if mode != "External" and target == name:
+                    removed.append((src, r.get("Id", "")))
                     r.getparent().remove(r)
-        ct = self.xml("[Content_Types].xml")
+        ct = self.xml(self.find("[Content_Types].xml"))
         for o in list(ct):
-            if local(o.tag) == "Override" and o.get("PartName", "").lstrip("/") == name:
+            if local(o.tag) == "Override" and o.get("PartName", "").lstrip("/").lower() == name.lower():
                 ct.remove(o)
+        return removed
 
     @staticmethod
     def _rels_source(rels_name: str) -> str:
         d, b = posixpath.split(rels_name)
-        return posixpath.join(posixpath.dirname(d), b[:-len(".rels")]) if b != ".rels" else ""
+        return posixpath.join(posixpath.dirname(d), b[:-len(".rels")]) if b.lower() != ".rels" else ""
 
     def remove_rel(self, part: str, rid: str) -> str | None:
         """関係を1つ消す。行き先の部品名を返す。"""
@@ -356,7 +639,7 @@ def _unwrap(el) -> None:
 
 # --- 文字のつながった入れ物（段落・セルの文字） ---
 
-def _merged(sink: Sink, where: str, texts: list, seps: set[str], preserve: bool = True) -> None:
+def _merged(sink: Sink, where: str, texts: list, preserve: bool = True) -> None:
     """いくつかの文字要素に分かれた1つの文を、つなげて調べ、置き換えを分けて戻す。
 
     texts: (要素 or None) の並び。None は区切り（タブ・改行）。
@@ -397,6 +680,44 @@ def _merged(sink: Sink, where: str, texts: list, seps: set[str], preserve: bool 
             el.set(q(XML_NS, "space"), "preserve")
 
 
+def _set_attr(el, name: str, sink: Sink, where: str, formula: bool = False, as_name: bool = False) -> None:
+    v = el.get(name)
+    if v:
+        nv = sink.string(where, v, formula=formula, as_name=as_name)
+        if nv != v:
+            el.set(name, nv)
+
+
+_NUMBERISH = re.compile(r"[\d\s.,:;%+\-]*")
+
+
+def _generic_text(root, sink: Sink, label: str, skip: set[str] = frozenset(), show: bool = True) -> None:
+    """ほかの決まった扱いのない文字（念のため、1つずつ置き換える）。"""
+    for el in root.iter():
+        if not isinstance(el.tag, str) or el.tag in skip:
+            continue
+        if el.text and el.text.strip() and len(el) == 0:
+            # 位置や大きさの数字だけの文字は、置き換えはするが画面には出さない
+            el.text = sink.string(label, el.text, show=show and not _NUMBERISH.fullmatch(el.text))
+
+
+def _common_attrs(root, sink: Sink, label: str) -> None:
+    """代替テキスト（図・図形の説明とタイトル）、VMLの代替テキストとワードアートの文字。"""
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        n = local(el.tag)
+        if n in ("docPr", "cNvPr"):
+            _set_attr(el, "descr", sink, f"{label}（代替テキスト）")
+            _set_attr(el, "title", sink, f"{label}（代替テキスト）")
+            _set_attr(el, "name", sink, f"{label}（図の名前）")
+        elif el.tag.startswith("{" + VML + "}"):
+            _set_attr(el, "alt", sink, f"{label}（代替テキスト）")
+            _set_attr(el, "title", sink, f"{label}（代替テキスト）")
+            if n == "textpath":
+                _set_attr(el, "string", sink, f"{label}（ワードアート）")
+
+
 # ---------------------------------------------------------------------------
 # Word
 # ---------------------------------------------------------------------------
@@ -415,7 +736,7 @@ _W_SETTINGS_REMOVE = {"docVars", "attachedTemplate", "trackRevisions", "revision
 
 
 def _word_label(part: str) -> str:
-    b = posixpath.basename(part)
+    b = posixpath.basename(part).lower()
     if b.startswith("header"):
         return "ヘッダー"
     if b.startswith("footer"):
@@ -424,7 +745,7 @@ def _word_label(part: str) -> str:
         return "脚注"
     if b.startswith("endnotes"):
         return "文末脚注"
-    if "glossary" in part:
+    if "glossary" in part.lower():
         return "定型句"
     return "本文"
 
@@ -441,6 +762,30 @@ def _strip_revisions(root) -> None:
         _unwrap(el)
     for el in list(root.iter(q(W, "delText"), q(W, "delInstrText"))):
         _remove(el)
+
+
+def _strip_ruby(root) -> None:
+    """ルビ（ふりがな）を外し、親文字だけ残す。読みに名前が残るのと、ルビが文字の間に入って語が切れるのを防ぐ。"""
+    for ruby in list(root.iter(q(W, "ruby"))):
+        base = ruby.find(q(W, "rubyBase"))
+        runs = list(base) if base is not None else []
+        run = ruby.getparent()
+        if run is not None and run.tag == q(W, "r") and run.getparent() is not None:
+            parent = run.getparent()
+            i = parent.index(run)
+            run.remove(ruby)
+            for k, r in enumerate(runs):
+                parent.insert(i + 1 + k, r)
+            if all(local(ch.tag) == "rPr" for ch in run if isinstance(ch.tag, str)):
+                parent.remove(run)
+        else:
+            p = ruby.getparent()
+            if p is None:
+                continue
+            i = p.index(ruby)
+            for k, r in enumerate(runs):
+                p.insert(i + k, r)
+            p.remove(ruby)
 
 
 def _paragraph_texts(p) -> list:
@@ -465,21 +810,45 @@ def _paragraph_texts(p) -> list:
     return out
 
 
+def _field_codes(root) -> list[list]:
+    """フィールドコード（instrText）を、フィールドごとにまとめる。1つのコードが文字要素や段落に分かれていてもつなげる。"""
+    groups: list[list] = []
+    stack: list[list] = []  # [まとめ, コードを集めている途中か]
+    for el in root.iter(q(W, "fldChar"), q(W, "instrText")):
+        if el.tag == q(W, "fldChar"):
+            t = el.get(q(W, "fldCharType"))
+            if t == "begin":
+                g: list = []
+                groups.append(g)
+                stack.append([g, True])
+            elif t == "separate" and stack:
+                stack[-1][1] = False
+            elif t == "end" and stack:
+                stack.pop()
+        elif stack and stack[-1][1]:
+            stack[-1][0].append(el)
+        else:
+            groups.append([el])
+    return [g for g in groups if g]
+
+
 def _word_part(pkg: Package, part: str, sink: Sink) -> None:
     root = pkg.xml(part)
     _strip_revisions(root)
+    _strip_ruby(root)
     label = _word_label(part)
     for p in root.iter(q(W, "p")):
-        _merged(sink, label, _paragraph_texts(p), set())
-    for el in root.iter(q(W, "instrText")):
-        el.text = sink.string(f"{label}（フィールド）", el.text, formula=False)
+        _merged(sink, label, _paragraph_texts(p))
+    for group in _field_codes(root):
+        _merged(sink, f"{label}（フィールド）", group)
     _common_attrs(root, sink, label)
     for el in root.iter(q(W, "fldSimple")):
         _set_attr(el, q(W, "instr"), sink, f"{label}（フィールド）")
     for el in root.iter(q(W, "hyperlink")):
         _set_attr(el, q(W, "tooltip"), sink, f"{label}（リンク）")
+        _set_attr(el, q(W, "anchor"), sink, f"{label}（リンク）", as_name=True)
     for el in root.iter(q(W, "bookmarkStart")):
-        _set_attr(el, q(W, "name"), sink, f"{label}（しおり）")
+        _set_attr(el, q(W, "name"), sink, f"{label}（しおり）", as_name=True)
     for tag, what in _W_VAL_PLACES.items():
         for el in root.iter(q(W, tag)):
             _set_attr(el, q(W, "val"), sink, f"{label}（{what}）")
@@ -495,47 +864,18 @@ _W_VAL_PLACES = {
 }
 
 
+def _numbering(pkg: Package, part: str, sink: Sink) -> None:
+    """段落番号の書式（「第%1条」など）。"""
+    root = pkg.xml(part)
+    for el in root.iter(q(W, "lvlText")):
+        _set_attr(el, q(W, "val"), sink, "段落番号")
+
+
 def _drawing_paragraphs(root, sink: Sink, label: str) -> None:
     """図形・テキストボックス・グラフの段落（DrawingML の a:p）。文字要素に分かれた名前もつなげて置き換える。"""
     for p in root.iter(q(A, "p")):
         texts = [el if el.tag == q(A, "t") else None for el in p.iter(q(A, "t"), q(A, "br"))]
-        _merged(sink, label, texts, set(), preserve=False)
-
-
-def _set_attr(el, name: str, sink: Sink, where: str, formula: bool = False) -> None:
-    v = el.get(name)
-    if v:
-        nv = sink.string(where, v, formula=formula)
-        if nv != v:
-            el.set(name, nv)
-
-
-def _common_attrs(root, sink: Sink, label: str) -> None:
-    """代替テキスト（図・図形の説明とタイトル）とVMLの代替テキスト。"""
-    for el in root.iter():
-        if not isinstance(el.tag, str):
-            continue
-        n = local(el.tag)
-        if n in ("docPr", "cNvPr"):
-            _set_attr(el, "descr", sink, f"{label}（代替テキスト）")
-            _set_attr(el, "title", sink, f"{label}（代替テキスト）")
-            _set_attr(el, "name", sink, f"{label}（図の名前）")
-        elif el.tag.startswith("{urn:schemas-microsoft-com:vml}"):
-            _set_attr(el, "alt", sink, f"{label}（代替テキスト）")
-            _set_attr(el, "title", sink, f"{label}（代替テキスト）")
-
-
-_NUMBERISH = re.compile(r"[\d\s.,:;%+\-]*")
-
-
-def _generic_text(root, sink: Sink, label: str, skip: set[str] = frozenset(), show: bool = True) -> None:
-    """ほかの決まった扱いのない文字（念のため、1つずつ置き換える）。"""
-    for el in root.iter():
-        if not isinstance(el.tag, str) or el.tag in skip:
-            continue
-        if el.text and el.text.strip() and len(el) == 0:
-            # 位置や大きさの数字だけの文字は、置き換えはするが画面には出さない
-            el.text = sink.string(label, el.text, show=show and not _NUMBERISH.fullmatch(el.text))
+        _merged(sink, label, texts, preserve=False)
 
 
 def _drawing_part(pkg: Package, part: str, sink: Sink, label: str) -> None:
@@ -544,15 +884,16 @@ def _drawing_part(pkg: Package, part: str, sink: Sink, label: str) -> None:
     _drawing_paragraphs(root, sink, label)
     _common_attrs(root, sink, label)
     for el in root.iter(q(C, "f")):
-        el.text = sink.string(f"{label}（参照）", el.text, formula=True)
+        el.text = sink.formula(f"{label}（参照）", el.text)
     for el in root.iter(q(C, "v")):
         if _in_num_cache(el):
-            rep = sink.replacer.number(el.text or "") if sink.writing else None
-            if rep:
+            if sink.writing and sink.replacer.number(el.text):
                 raise OfficeError("グラフの数値に置換表の番号が入っています。グラフを外してから選んでください。")
             continue
         el.text = sink.string(label, el.text)
-    _generic_text(root, sink, label, skip={q(A, "t"), q(C, "f"), q(C, "v")})
+    for el in root.iter(q(C, "formatCode")):
+        el.text = sink.string(f"{label}（表示形式）", el.text, show=False)
+    _generic_text(root, sink, label, skip={q(A, "t"), q(C, "f"), q(C, "v"), q(C, "formatCode")})
 
 
 def _in_num_cache(el) -> bool:
@@ -571,7 +912,9 @@ def _in_num_cache(el) -> bool:
 # Excel
 # ---------------------------------------------------------------------------
 
-def _xlsx(pkg: Package, sink: Sink, wb_part: str) -> None:
+def _xlsx(pkg: Package, sink: Sink, wb_part: str) -> set[str]:
+    """Excelの部品を読む（書く）。扱った部品の名前を返す。"""
+    handled = {wb_part}
     wb = pkg.xml(wb_part)
     sheets: list[tuple[str, str]] = []  # (表示名, 部品)
     rid_attr = q(RNS, "id")
@@ -615,45 +958,71 @@ def _xlsx(pkg: Package, sink: Sink, wb_part: str) -> None:
             raise OfficeError("記号に置き換えるとシート名が31文字を超えます。シート名を短くしてから選んでください。")
         if len({n.casefold() for n in names}) != len(names):
             raise OfficeError("記号に置き換えると同じ名前のシートができてしまいます。シート名を変えてから選んでください。")
+    # 名前の定義：名前は【】なしの形（数式の中の参照も同じ形にそろえる）、中身は数式
+    defined = []
     for dn in wb.iter(q(S, "definedName")):
-        dn.text = sink.string("名前の定義", dn.text, formula=True)
+        _set_attr(dn, "name", sink, "名前の定義", as_name=True)
+        defined.append((dn.get("localSheetId", ""), dn.get("name", "").casefold()))
+        dn.text = sink.formula("名前の定義", dn.text)
+    if sink.writing and len(set(defined)) != len(defined):
+        raise OfficeError("記号に置き換えると同じ名前の定義ができてしまいます。名前の定義を変えてから選んでください。")
     _generic_text(wb, sink, "ブック", skip={q(S, "definedName")})
 
     # 共有文字列
     for ss in pkg.related(wb_part, "sharedStrings"):
+        handled.add(ss)
         root = pkg.xml(ss)
         for el in list(root.iter(q(S, "rPh"), q(S, "phoneticPr"))):
             _remove(el)
         for i, si in enumerate(root.iter(q(S, "si"))):
             texts = [t for t in si.iter(q(S, "t"))]
-            _merged(sink, first_cell.get(i, "セル"), texts, set())
+            _merged(sink, first_cell.get(i, "セル"), texts)
 
     for name, part in sheets:
         if part and part in pkg.parts:
+            handled.add(part)
             _sheet(pkg, part, sink, name)
     if sink.recalc:
         _calc_on_load(wb)
 
-    # テーブル・ピボット・外部リンク・図形・グラフ
-    for part in list(pkg.parts):
-        if part not in pkg.parts or not part.endswith(".xml"):
-            continue
-        if part.startswith("xl/tables/"):
+    # 表示形式・テーブル・ピボット・外部リンク
+    table_names = []
+    for part in pkg.xml_parts():
+        low = part.lower()
+        if low.startswith("xl/styles"):
+            handled.add(part)
+            for nf in pkg.xml(part).iter(q(S, "numFmt")):
+                _set_attr(nf, "formatCode", sink, "表示形式")
+        elif low.startswith("xl/tables/"):
+            handled.add(part)
             root = pkg.xml(part)
+            for a in ("name", "displayName"):
+                _set_attr(root, a, sink, "テーブルの名前", as_name=True)
+            table_names.append(root.get("displayName", "").casefold())
             for col in root.iter(q(S, "tableColumn")):
                 _set_attr(col, "name", sink, "テーブルの列名")
             for f in root.iter(q(S, "calculatedColumnFormula"), q(S, "totalsRowFormula")):
-                f.text = sink.string("テーブルの数式", f.text, formula=True)
-        elif part.startswith("xl/pivotCache/") or part.startswith("xl/pivotTables/"):
+                f.text = sink.formula("テーブルの数式", f.text)
+        elif low.startswith("xl/pivotcache/") or low.startswith("xl/pivottables/"):
+            handled.add(part)
             _pivot(pkg, part, sink)
-        elif part.startswith("xl/externalLinks/"):
+        elif low.startswith("xl/externallinks/"):
+            handled.add(part)
             root = pkg.xml(part)
             for el in root.iter():
                 if not isinstance(el.tag, str):
                     continue
-                for a in ("val", "refersTo", "name"):
-                    _set_attr(el, a, sink, "外部リンク", formula=(a == "refersTo"))
+                _set_attr(el, "val", sink, "外部リンク")
+                _set_attr(el, "refersTo", sink, "外部リンク", formula=True)
+                _set_attr(el, "name", sink, "外部リンク", as_name=local(el.tag) == "definedName")
             _generic_text(root, sink, "外部リンク")
+    if sink.writing and len(set(table_names)) != len(table_names):
+        raise OfficeError("記号に置き換えると同じ名前のテーブルができてしまいます。テーブル名を変えてから選んでください。")
+    return handled
+
+
+_NUMBER_NOTE = ("数値のセルに入っていた番号を、記号の文字に置き換えました。そのセルを使う計算（SUMなど）は、"
+                "結果が変わることがあります。")
 
 
 def _sheet(pkg: Package, part: str, sink: Sink, sheet_name: str) -> None:
@@ -674,9 +1043,9 @@ def _sheet(pkg: Package, part: str, sink: Sink, sheet_name: str) -> None:
         t = c.get("t")
         f = c.find(q(S, "f"))
         if f is not None:
-            f.text = sink.string(f"{ref}（数式）", f.text, formula=True)
+            f.text = sink.formula(f"{ref}（数式）", f.text)
             v = c.find(q(S, "v"))
-            if sink.writing and t in (None, "n") and v is not None and sink.replacer.number(v.text or ""):
+            if sink.writing and t in (None, "n") and v is not None and sink.replacer.number(v.text):
                 # 数式の答えとして残っている番号は消す（開いたときにExcelが計算し直す）
                 c.remove(v)
                 sink.recalc = True
@@ -684,7 +1053,7 @@ def _sheet(pkg: Package, part: str, sink: Sink, sheet_name: str) -> None:
             for is_ in c.iter(q(S, "is")):
                 for el in list(is_.iter(q(S, "rPh"), q(S, "phoneticPr"))):
                     _remove(el)
-                _merged(sink, ref, list(is_.iter(q(S, "t"))), set())
+                _merged(sink, ref, list(is_.iter(q(S, "t"))))
         elif t == "str":
             v = c.find(q(S, "v"))
             if v is not None:
@@ -692,20 +1061,20 @@ def _sheet(pkg: Package, part: str, sink: Sink, sheet_name: str) -> None:
         elif t in (None, "n") and f is None:
             v = c.find(q(S, "v"))
             if v is not None and sink.writing:
-                rep = sink.replacer.number(v.text or "")
+                rep = sink.replacer.number(v.text)
                 if rep:
                     _number_to_text(c, v, rep)
+                    sink.note(_NUMBER_NOTE)
     for hf in root.iter(q(S, "headerFooter")):
         for el in hf:
             if isinstance(el.tag, str) and el.text:
-                shown = bool(_HF_CODES.sub("", el.text).strip())  # &P（ページ番号）などの指定だけなら出さない
-                el.text = sink.string(f"{sheet_name}（ヘッダー・フッター）", el.text, show=shown)
+                el.text = _header_footer(sink, f"{sheet_name}（ヘッダー・フッター）", el.text)
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
         n = local(el.tag)
         if n in ("formula", "formula1", "formula2", "f") and el.tag != q(S, "f"):
-            el.text = sink.string(f"{sheet_name}（入力規則・条件付き書式）", el.text, formula=True)
+            el.text = sink.formula(f"{sheet_name}（入力規則・条件付き書式）", el.text)
         elif n == "hyperlink":
             for a in ("display", "tooltip"):
                 _set_attr(el, a, sink, f"{sheet_name}（リンク）")
@@ -717,7 +1086,49 @@ def _sheet(pkg: Package, part: str, sink: Sink, sheet_name: str) -> None:
                      and local(el.tag) in ("formula", "formula1", "formula2", "f", "sqref")})
 
 
-_HF_CODES = re.compile(r'&"[^"]*"|&\d+|&[A-Za-z&]')
+# ヘッダー・フッターの指定。&L &C &R（左・中・右）と &P &N &D &T &F &A &Z &G（ページ番号などを入れる）は区切り、
+# 字体・大きさ・色・太字などの指定は文字の間に入っても語を切らない（「山&12田」も「山田」として調べる）
+_HF_TOKEN = re.compile(r'&"[^"]*"?|&\d+|&K(?:[0-9A-Fa-f]{6}|\d\d[+-]\d{3})|&&|&.?', re.S)
+_HF_BREAK = set("LCRPNDTFAZGlcrpndtfazg")
+
+
+def hf_segments(text: str) -> list[tuple[str, list[int]]]:
+    """(指定を除いた文字, 元の位置の並び) の区切りごとの一覧。"""
+    segs: list[tuple[str, list[int]]] = []
+    chars: list[str] = []
+    idx: list[int] = []
+
+    def close():
+        if chars:
+            segs.append(("".join(chars), list(idx)))
+        chars.clear()
+        idx.clear()
+
+    i = 0
+    while i < len(text):
+        if text[i] == "&":
+            m = _HF_TOKEN.match(text, i)
+            tok = m.group()
+            if tok == "&&":
+                chars.append("&")
+                idx.append(i)
+            elif len(tok) == 2 and tok[1] in _HF_BREAK:
+                close()
+            i += len(tok)
+            continue
+        chars.append(text[i])
+        idx.append(i)
+        i += 1
+    close()
+    return segs
+
+
+def _header_footer(sink: Sink, where: str, text: str) -> str:
+    out_edits: Edits = []
+    for plain, idx in hf_segments(text):
+        for s, e, rep in sink.text(where, plain):
+            out_edits.append((idx[s], idx[e - 1] + 1, rep))
+    return apply_edits(text, out_edits) if out_edits else text
 
 
 def _number_to_text(c, v, rep: str) -> None:
@@ -767,7 +1178,7 @@ def _pivot(pkg: Package, part: str, sink: Sink) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 共通（文書のプロパティ、関係、埋め込み）
+# 共通（文書のプロパティ、関係、埋め込み、確かめられない部品）
 # ---------------------------------------------------------------------------
 
 _CORE_BLANK = {"creator", "lastModifiedBy", "title", "subject", "description", "keywords", "category",
@@ -775,57 +1186,140 @@ _CORE_BLANK = {"creator", "lastModifiedBy", "title", "subject", "description", "
 _APP_BLANK = {"Company", "Manager", "HyperlinkBase"}
 
 
-def _props(pkg: Package, sink: Sink) -> None:
+def _props(pkg: Package, sink: Sink) -> set[str]:
+    handled = set()
     for t in pkg.related("", "thumbnail") + pkg.related("", "custom-properties"):
         pkg.remove_part(t)
     for core in pkg.related("", "core-properties"):
+        handled.add(core)
         for el in pkg.xml(core):
             if local(el.tag) in _CORE_BLANK:
                 el.text = None
+        _generic_text(pkg.xml(core), sink, "文書の情報", show=False)
     for app in pkg.related("", "extended-properties"):
+        handled.add(app)
         root = pkg.xml(app)
         for el in root:
             if local(el.tag) in _APP_BLANK:
                 el.text = None
         _generic_text(root, sink, "文書の情報", show=False)
+    return handled
+
+
+def link_text(target: str) -> str:
+    """リンク先の %E5%B1%B1 のような書き方を、元の文字に戻す（調べるため）。"""
+    if "%" not in target:
+        return target
+    raw = unquote_to_bytes(target)
+    for enc in ("utf-8", "cp932"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return target
 
 
 def _external_rels(pkg: Package, sink: Sink) -> None:
-    for name in list(pkg.parts):
-        if not name.endswith(".rels") or name not in pkg.parts:
+    """外へのリンク先（mailto:・tel:・ファイルの場所など）。%で書かれた文字も戻して調べる。"""
+    for name in pkg.rels_parts():
+        if name not in pkg.parts:
             continue
         src = Package._rels_source(name)
         for r, _typ, target, mode in pkg.rels(src):
-            if mode == "External":
-                _set_attr(r, "Target", sink, "リンク先")
+            if mode != "External" or not target:
+                continue
+            decoded = link_text(target)
+            edits = sink.text("リンク先", decoded)
+            if edits:
+                new = apply_edits(decoded, edits)
+                r.set("Target", quote(new, safe=":/?#[]@!$&'()*+,;=-._~\\") if decoded != target else new)
 
 
-_IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".emf", ".wmf", ".svg", ".jfif", ".webp")
+def _drop_printer_settings(pkg: Package) -> None:
+    """プリンターの設定（中は調べられない）を消し、指していた印も外す。"""
+    for name in [n for n in pkg.parts if "printersettings" in n.lower() and n.lower().endswith(".bin")]:
+        for src, rid in pkg.remove_part(name):
+            if not rid or not pkg.is_xml(src):
+                continue
+            for el in list(pkg.xml(src).iter()):
+                if isinstance(el.tag, str) and el.get(q(RNS, "id")) == rid:
+                    if local(el.tag) == "printerSettings":
+                        _remove(el)
+                    else:
+                        del el.attrib[q(RNS, "id")]
+
+
+def part_kind(pkg: Package, name: str) -> str:
+    """xml / office（埋め込まれたWord・Excel）/ image / font / printer / unknown。"""
+    low = name.lower()
+    ext = posixpath.splitext(low)[1]
+    if low == "[content_types].xml" or pkg.is_xml(name):
+        return "xml"
+    if "/embeddings/" in low and ext in _OFFICE_EMBED_EXT:
+        return "office"
+    if ext in _IMAGE_EXT:
+        return "image"
+    if ext in _FONT_EXT:
+        return "font"
+    if "printersettings" in low and ext == ".bin":
+        return "printer"
+    return "unknown"
+
+
+def unknown_part_message(name: str) -> str:
+    low = name.lower()
+    ext = posixpath.splitext(low)[1]
+    if "afchunk" in low or (low.startswith("word/") and ext in (".htm", ".html", ".mht", ".mhtml", ".rtf", ".txt")):
+        return ("別の形式（HTMLなど）で取り込まれた文章が入っています。Wordで開いて、いったん保存し直してから"
+                "選んでください。")
+    if "/model/" in low:
+        return "Excelのデータモデル（Power Pivot）が入っています。データモデルを外してから選んでください。"
+    if "vbaproject" in low or "vbadata" in low:
+        return "マクロが入っています。マクロのない形式（.docx / .xlsx）で保存し直してから選んでください。"
+    if "activex" in low:
+        return "ActiveXのコントロールが入っています。外してから選んでください。"
+    if "/embeddings/" in low:
+        return ("中を確かめられない埋め込みファイル（古い形式のExcelやPDFなど）が入っています。"
+                "埋め込みを外すか、図として貼り付け直してから選んでください。")
+    shown = ext.lstrip(".") or "拡張子なし"
+    return f"中を確かめられない部品（{shown}）が入っています。この部品を外してから選んでください。"
+
+
+def _inventory(pkg: Package, sink: Sink) -> None:
+    """部品を見て回る。確かめられない部品があれば止める。画像は警告を出す。"""
+    _drop_printer_settings(pkg)
+    for name in list(pkg.parts):
+        if name not in pkg.parts:
+            continue
+        k = part_kind(pkg, name)
+        if k == "unknown":
+            raise OfficeError(unknown_part_message(name))
+        if k == "image":
+            sink.warn("画像が入っています。画像の中の文字は確かめていません。")
+    for name in pkg.xml_parts():
+        if name.lower().startswith("customxml/") and local(pkg.xml(name).tag) == "DataMashup":
+            raise OfficeError("Power Query のクエリが入っています。クエリを外してから選んでください。")
 
 
 def _embeddings(pkg: Package, sink: Sink, depth: int) -> None:
     for name in list(pkg.parts):
-        if name not in pkg.parts:
+        if name not in pkg.parts or part_kind(pkg, name) != "office":
             continue
-        low = name.lower()
-        if "/embeddings/" in low:
-            ext = posixpath.splitext(low)[1]
-            if ext in (".docx", ".xlsx", ".docm", ".xlsm") and depth < MAX_DEPTH:
-                inner = Package(pkg.parts[name])
-                _ooxml(inner, sink, depth + 1)
-                if sink.writing:
-                    pkg.parts[name] = inner.to_bytes()
-            else:
-                sink.warn("埋め込まれたファイル（図として貼り付けたExcelやPDFなど）があります。中の文字は確かめていません。")
-        elif "/media/" in low or low.endswith(_IMAGE_EXT):
-            sink.warn("画像が入っています。画像の中の文字は確かめていません。")
+        if depth >= MAX_DEPTH:
+            raise OfficeError("埋め込まれたファイルの入れ子が深すぎるため、扱えません。")
+        try:
+            inner = Package(pkg.parts[name])
+            _ooxml(inner, sink, depth + 1)
+        except OfficeError as e:
+            raise OfficeError(f"埋め込まれたファイルを扱えませんでした：{e}") from e
+        if sink.writing:
+            pkg.parts[name] = inner.to_bytes()
 
 
 def _ooxml(pkg: Package, sink: Sink, depth: int = 0) -> None:
     """WordかExcelの入れ物を、決まった順に読む（書く）。"""
     main = None
-    kind = None
-    for r, typ, target, mode in pkg.rels(""):
+    for _r, typ, target, _mode in pkg.rels(""):
         if typ == "officeDocument" and target in pkg.parts:
             main = target
     if main is None:
@@ -838,12 +1332,17 @@ def _ooxml(pkg: Package, sink: Sink, depth: int = 0) -> None:
     else:
         raise OfficeError("WordやExcelの本体の形が分かりませんでした。")
 
-    _props(pkg, sink)
+    for _r, typ, _target, _mode in pkg.rels(main):
+        if typ.lower() == "afchunk":
+            raise OfficeError(unknown_part_message("word/afchunk"))
+    handled = _props(pkg, sink)  # 縮小版の画像などは先に消す
+    _inventory(pkg, sink)
     if kind == "docx":
         for typ in ("comments", "commentsExtended", "commentsIds", "commentsExtensible", "people"):
             for t in pkg.related(main, typ):
                 pkg.remove_part(t)
         for t in pkg.related(main, "settings"):
+            handled.add(t)
             root = pkg.xml(t)
             for el in list(root):
                 if local(el.tag) in _W_SETTINGS_REMOVE:
@@ -851,6 +1350,7 @@ def _ooxml(pkg: Package, sink: Sink, depth: int = 0) -> None:
             for r, typ, _target, _mode in pkg.rels(t):
                 if typ == "attachedTemplate":
                     r.getparent().remove(r)
+            _generic_text(root, sink, "文書の設定", show=False)
         word_parts = [main]
         for typ in ("header", "footer", "footnotes", "endnotes", "glossaryDocument"):
             word_parts += pkg.related(main, typ)
@@ -858,22 +1358,27 @@ def _ooxml(pkg: Package, sink: Sink, depth: int = 0) -> None:
             for typ in ("header", "footer", "footnotes", "endnotes"):
                 word_parts += pkg.related(g, typ)
         for part in dict.fromkeys(word_parts):
+            handled.add(part)
             _word_part(pkg, part, sink)
+        for part in pkg.related(main, "numbering"):
+            handled.add(part)
+            _numbering(pkg, part, sink)
     else:
-        _xlsx(pkg, sink, main)
+        handled |= _xlsx(pkg, sink, main)
 
-    done = set()
-    for part in list(pkg.parts):
-        if part not in pkg.parts or not part.endswith(".xml"):
+    for part in pkg.xml_parts():
+        if part in handled:
             continue
         low = part.lower()
-        if "/charts/" in low or "/diagrams/" in low or "/drawings/" in low and not low.endswith(".vml"):
-            label = "グラフ" if "/charts/" in low else "図形"
-            _drawing_part(pkg, part, sink, label)
-            done.add(part)
+        if "/charts/" in low or "/diagrams/" in low or "/drawings/" in low:
+            _drawing_part(pkg, part, sink, "グラフ" if "/charts/" in low else "図形")
         elif low.startswith("customxml/item") and "props" not in low:
             _generic_text(pkg.xml(part), sink, "文書に付いたデータ")
-            done.add(part)
+        elif low.endswith(".svg"):
+            _generic_text(pkg.xml(part), sink, "図（SVG）")
+        else:
+            # 決まった扱いのない部品（スタイルなど）も、文字があれば置き換える（画面には出さない）
+            _generic_text(pkg.xml(part), sink, part_label(part), show=False)
     for part in list(pkg.parts):
         if part in pkg.parts and part.lower().endswith(".vml"):
             root = pkg.xml(part)
@@ -896,14 +1401,14 @@ def kind_of(path: Path) -> str:
 
 def _run(kind: str, data: bytes, sink: Sink) -> bytes:
     if kind in ("txt", "csv"):
-        return _process_text(data, sink)
+        return _process_text(data, sink, kind)
     pkg = Package(data)
     _ooxml(pkg, sink)
     return pkg.to_bytes() if sink.writing else data
 
 
 def read_office(path: Path) -> OfficeDoc:
-    """ファイルを読み、画面に出す文字（置き換える前）と警告を返す。元のファイルは読むだけ。"""
+    """ファイルを読み、調べる文字（置き換える前）と警告を返す。元のファイルは読むだけ。"""
     path = Path(path)
     kind = kind_of(path)
     try:
@@ -915,9 +1420,17 @@ def read_office(path: Path) -> OfficeDoc:
     return OfficeDoc(path, kind, sink.units, sink.warnings)
 
 
+def anonymize_with_notes(kind: str, data: bytes, table: ReplacementTable,
+                         rejected: set[str] = frozenset()) -> tuple[bytes, list[str]]:
+    """置き換えたファイルの中身と、知らせること（数値のセルを文字にした、など）を返す（まだ保存しない）。"""
+    sink = Sink(Replacer(table, rejected))
+    out = _run(kind, data, sink)
+    return out, sink.notes
+
+
 def anonymize(kind: str, data: bytes, table: ReplacementTable, rejected: set[str] = frozenset()) -> bytes:
     """置き換えたファイルの中身を返す（まだ保存しない）。"""
-    return _run(kind, data, Sink(Replacer(table, rejected)))
+    return anonymize_with_notes(kind, data, table, rejected)[0]
 
 
 def preview(text: str, replacer: Replacer) -> str:
@@ -932,10 +1445,23 @@ class _Checker:
     def __init__(self, table: ReplacementTable, rejected: set[str]):
         self.keys = check_keys(table)
         self.key_set = {k for k, _ in self.keys}
-        self.digit_keys = {k for k in self.key_set if k.isdigit()}
+        self.numbers = NumberKeys(table)
         self.symbols = known_symbols(table)
         self.rejected = set(rejected)
         self.found: list[OfficeLeftover] = []
+        # 図（EMF・WMF）の中の文字を探すための、置換表の語のバイト列
+        self.byte_keys: list[tuple[bytes, str]] = []
+        for k, real in self.keys:
+            if len(k) < 2:
+                continue
+            for enc in ("utf-16-le", "cp932", "utf-8"):
+                try:
+                    self.byte_keys.append((k.encode(enc), real))
+                except UnicodeEncodeError:
+                    continue
+
+    def add(self, where: str, word: str) -> None:
+        self.found.append(OfficeLeftover(where, word))
 
     def check(self, where: str, text: str | None, patterns: bool = True) -> None:
         """置換表の語と番号の形（patterns=False なら置換表の語だけ）が残っていないか。"""
@@ -944,12 +1470,20 @@ class _Checker:
         for word, _a, _b in find_leftovers_in_text(text, self.keys, self.rejected, self.symbols):
             if not patterns and key_of(word) not in self.key_set:
                 continue  # 属性の値（色・長さ・番号など）は番号の形では調べない
-            self.found.append(OfficeLeftover(where, word))
+            self.add(where, word)
+        if patterns:
+            for s, e, _sym in self.numbers.runs(text):
+                self.add(where, text[s:e])
 
     def check_number(self, where: str, text: str | None) -> None:
-        """数値として入っている文字は、置換表の番号とぴったり同じときだけ残りとみる。"""
-        if text and text.strip() in self.digit_keys:
-            self.found.append(OfficeLeftover(where, text.strip()))
+        """数値として入っている文字は、置換表の番号と同じ数のとき残りとみる（先頭の0や 1.2E6 の形も同じ数）。"""
+        if self.numbers.value(text):
+            self.add(where, (text or "").strip())
+
+    def check_bytes(self, where: str, data: bytes) -> None:
+        for b, real in self.byte_keys:
+            if b in data:
+                self.add(where, real)
 
 
 def _numeric_kind(el) -> str:
@@ -977,7 +1511,8 @@ def part_label(name: str) -> str:
         return "コメント"
     if low.startswith("word/"):
         for key, label in (("header", "ヘッダー"), ("footer", "フッター"), ("footnotes", "脚注"),
-                           ("endnotes", "文末脚注"), ("document", "本文"), ("settings", "文書の設定")):
+                           ("endnotes", "文末脚注"), ("document", "本文"), ("settings", "文書の設定"),
+                           ("numbering", "段落番号"), ("styles", "スタイル")):
             if b.startswith(key):
                 return label
     if low.startswith("xl/"):
@@ -985,6 +1520,8 @@ def part_label(name: str) -> str:
             return "シート名・名前の定義"
         if b == "sharedstrings.xml" or low.startswith("xl/worksheets/"):
             return "セル"
+        if b.startswith("styles"):
+            return "表示形式"
         if "pivot" in low:
             return "ピボット"
         if low.startswith("xl/externallinks/"):
@@ -995,23 +1532,45 @@ def part_label(name: str) -> str:
         return "グラフ"
     if "/drawings/" in low or "/diagrams/" in low:
         return "図形"
+    if low.startswith("customxml/"):
+        return "文書に付いたデータ"
     return "ファイルの中"
 
 
 def _check_package(pkg: Package, ch: _Checker, depth: int, prefix: str = "") -> None:
+    """部品ごとに：部品の名前、XMLの文字と属性1つずつ、図（EMF・WMF）の中、埋め込まれたファイルの中。"""
     for name in pkg.names:
         if name not in pkg.parts:
             continue
         label = prefix + part_label(name)
         ch.check(f"{prefix}部品の名前", name, patterns=False)
-        low = name.lower()
-        if "/embeddings/" in low and posixpath.splitext(low)[1] in (".docx", ".xlsx", ".docm", ".xlsm") \
-                and depth < MAX_DEPTH:
-            _check_package(Package(pkg.parts[name]), ch, depth + 1, f"{prefix}埋め込まれたファイルの")
+        k = part_kind(pkg, name)
+        if k == "office":
+            if depth >= MAX_DEPTH:
+                ch.add(f"{prefix}埋め込まれたファイル", "（入れ子が深すぎて確かめられません）")
+                continue
+            try:
+                inner = Package(pkg.parts[name])
+            except OfficeError:
+                ch.add(f"{prefix}埋め込まれたファイル", "（開けないため確かめられません）")
+                continue
+            _check_package(inner, ch, depth + 1, f"{prefix}埋め込まれたファイルの")
             continue
-        if not pkg.is_xml(name):
+        if k in ("unknown", "printer"):
+            ch.add(f"{prefix}確かめられない部品", posixpath.splitext(name)[1] or name)
             continue
-        for el in pkg.xml(name).iter():
+        if k == "image":
+            if name.lower().endswith(_METAFILE_EXT):
+                ch.check_bytes(f"{prefix}図（EMF・WMF）の中", pkg.parts[name])
+            continue
+        if k != "xml":
+            continue
+        try:
+            root = pkg.xml(name)
+        except OfficeError:
+            ch.add(label, "（XMLが壊れていて確かめられません）")
+            continue
+        for el in root.iter():
             if not isinstance(el.tag, str):
                 continue
             if el.text and el.text.strip():
@@ -1022,29 +1581,44 @@ def _check_package(pkg: Package, ch: _Checker, depth: int, prefix: str = "") -> 
                     ch.check(label, el.text)
             if el.tail and el.tail.strip():
                 ch.check(label, el.tail)
-            for v in el.attrib.values():
+            for a, v in el.attrib.items():
                 ch.check(label, v, patterns=False)
+                if local(el.tag) == "n" and a == "v":
+                    ch.check_number(label, v)  # ピボットの元データの数値
 
 
 def find_leftovers(kind: str, data: bytes, table: ReplacementTable,
                    rejected: set[str] = frozenset()) -> list[OfficeLeftover]:
-    """出来上がったファイルに、置換表の語や番号が残っていないか。"""
+    """出来上がったファイルに、置換表の語や番号が残っていないか。
+
+    2通りで見る。1つは部品ごとに、文字と属性を1つずつ（置き換えの手順が見落とした場所も拾う）。
+    もう1つは、置き換えと同じ手順で同じまとまり（段落・フィールド・セル・CSVの1行など）を作り、
+    まとまりごとに見る（文字要素に分かれた語、%で書かれたリンク先、& でつないだ数式の文字列なども拾う）。
+    """
     ch = _Checker(table, rejected)
     if kind in ("txt", "csv"):
         text, _enc, _bom = _decode(data)
-        for n, line in enumerate(text.splitlines(), 1):
-            ch.check(f"{n}行目", line)
+        for where, body in text_units(text, kind):
+            ch.check(where, body)
         return ch.found
+    _check_package(Package(data), ch, 0)
+    sink = Sink()
+    try:
+        _ooxml(Package(data), sink)
+    except OfficeError as e:
+        ch.add("ファイルの中", str(e))
+    for u in sink.units:
+        ch.check(u.where, u.text)
     pkg = Package(data)
-    _check_package(pkg, ch, 0)
     for t in pkg.related("", "core-properties"):
         for el in pkg.xml(t):
             if local(el.tag) in _CORE_BLANK and el.text:
-                ch.found.append(OfficeLeftover("文書の情報", el.text))
+                ch.add("文書の情報", el.text)
     return ch.found
 
 
 __all__ = [
     "FILE_FILTER", "KINDS", "OfficeDoc", "OfficeError", "OfficeLeftover", "Replacer", "Unit",
-    "anonymize", "find_leftovers", "fix_formula", "kind_of", "part_label", "preview", "read_office",
+    "anonymize", "anonymize_with_notes", "find_leftovers", "fix_formula", "kind_of", "part_label", "preview",
+    "read_office",
 ]

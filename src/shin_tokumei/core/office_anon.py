@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import applog
 from .detect import CANDIDATE, TABLE, DictionaryError, Hit, key_of, names_in_filename
-from .office import OfficeDoc, OfficeError, OfficeLeftover, Replacer, anonymize, find_leftovers, read_office
+from .office import OfficeDoc, OfficeError, OfficeLeftover, Replacer, anonymize_with_notes, find_leftovers, read_office
 from .pdf_anon import AnonSession, default_output_dir, filename_leftovers, output_name
 from .paths import unique_path
 from .secure_file import atomic_write_bytes
@@ -33,6 +33,8 @@ class OfficeJob:
     hits: dict[int, list[Hit]] = field(default_factory=dict)
     filename_names: list[str] = field(default_factory=list)
     output: Path | None = None
+    notes: list[str] = field(default_factory=list)  # 書き出したときに知らせること
+    replaced: Path | None = None  # 書き出し直しで消した、前に書き出したファイル
 
     def all_hits(self):
         for i in sorted(self.hits):
@@ -106,10 +108,16 @@ def preview_text(session: AnonSession, job: OfficeJob, index: int) -> str:
 class OfficeExportResult:
     output: Path | None
     leftovers: list[OfficeLeftover]
+    notes: list[str] = field(default_factory=list)
+    replaced: Path | None = None  # 前に書き出したファイルを、新しいものに置き換えたとき
 
 
 def export(job: OfficeJob, table: ReplacementTable, out_dir: Path, rejected: set[str] = frozenset()) -> OfficeExportResult:
-    """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。"""
+    """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。
+
+    同じファイルをこの画面で前に書き出していれば（置換表に語を足して書き出し直すとき）、前のファイルは
+    古い内容（隠れていない語があるかもしれない）なので、新しいファイルに置き換える。ほかのファイルは上書きしない。
+    """
     if job.doc is None:
         raise OfficeError(job.error or "ファイルを読めていません。")
     applog.stage("office_export_build")
@@ -117,7 +125,7 @@ def export(job: OfficeJob, table: ReplacementTable, out_dir: Path, rejected: set
         data = job.path.read_bytes()
     except OSError as e:
         raise OfficeError("元のファイルを読めませんでした。ほかのアプリで開いていないか確かめてください。") from e
-    out = anonymize(job.doc.kind, data, table, set(rejected))
+    out, notes = anonymize_with_notes(job.doc.kind, data, table, set(rejected))
     applog.stage("office_export_recheck")
     left = find_leftovers(job.doc.kind, out, table, set(rejected))
     name = output_name(job.path.stem, table, job.filename_names)
@@ -128,11 +136,26 @@ def export(job: OfficeJob, table: ReplacementTable, out_dir: Path, rejected: set
         return OfficeExportResult(None, left)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = unique_path(out_dir / f"{name}{job.path.suffix.lower()}")
+    wanted = out_dir / f"{name}{job.path.suffix.lower()}"
+    old = job.output if job.output is not None and job.output.exists() else None
+    replaced = None
+    if old is not None and old.parent.resolve() == out_dir.resolve() and old.name == wanted.name:
+        path = old  # 前に書き出したファイルを、新しい内容で置き換える
+        replaced = old
+    else:
+        path = unique_path(wanted)
     atomic_write_bytes(path, out)
+    if old is not None and old != path:
+        try:
+            old.unlink()  # 名前が変わったとき（ファイル名の名前を置換表に足したときなど）は、前のファイルを消す
+            replaced = old
+        except OSError as e:
+            applog.error("office_export_remove_old", e)
     job.output = path
+    job.notes = notes
+    job.replaced = replaced
     applog.stage("office_export_done")
-    return OfficeExportResult(path, [])
+    return OfficeExportResult(path, [], notes, replaced)
 
 
 def describe_block(leftovers: list[OfficeLeftover]) -> str:
