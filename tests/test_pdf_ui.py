@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("PyQt6.QtWidgets")
 
-from PyQt6.QtCore import QRectF  # noqa: E402
+from PyQt6.QtCore import QPointF, QRectF  # noqa: E402
 
 from conftest import make_pdf, make_tiny_ocr  # noqa: E402
 from shin_tokumei.context import AppContext  # noqa: E402
@@ -166,3 +166,158 @@ def test_anonymized_folder_pdfs_are_refused(qtbot, ctx, tmp_path, said, monkeypa
     monkeypatch.setattr(messages, "open_files", lambda *a: [str(d / "x.pdf")])
     win.start_feature(mw.FEATURE_PDF)
     assert said["warn"] and not win.windows
+
+
+def test_progress_text_and_cancel_loading(qtbot, ctx, splitter, tmp_path, said, monkeypatch):
+    import time
+
+    from shin_tokumei.core import pdf_text
+    from shin_tokumei.ui.pdf_window import STATUS_CANCELLED
+
+    def slow_read(path, ocr, progress=None, **kw):
+        for i in range(200):
+            progress(i, 200)
+            time.sleep(0.01)
+        raise AssertionError("やめていない")
+
+    monkeypatch.setattr(pdf_text, "read_pdf", slow_read)
+    a = make_pdf(tmp_path / "a.pdf", [LINES])
+    b = make_pdf(tmp_path / "b.pdf", [LINES])
+    w, t, path = _window(qtbot, ctx, splitter, [a, b], fast=True)
+    assert w.busy_panel.isVisibleTo(w)
+    qtbot.waitUntil(lambda: "200ページ中" in w.busy_text.text(), timeout=5000)
+    assert "読み取り中：a.pdf" in w.busy_text.text() and "ページ目を読み取っています" in w.busy_text.text()
+    w.cancel()
+    qtbot.waitUntil(lambda: _idle(w), timeout=10000)
+    assert w.status[id(w.jobs[0])] == STATUS_CANCELLED and w.status[id(w.jobs[1])] == STATUS_CANCELLED
+    assert not w.busy_panel.isVisibleTo(w)
+    assert "やめたので書き出していません" in said["info"][-1]
+    assert not (tmp_path / "匿名化済み").exists()
+
+
+def test_progress_label(qtbot, ctx, splitter, tmp_path, said):
+    src = make_pdf(tmp_path / "a.pdf", [LINES])
+    w, t, path = _window(qtbot, ctx, splitter, [src])
+    qtbot.waitUntil(lambda: w.current is not None and _idle(w), timeout=20000)
+    w._on_progress("読み取っています", 4, 12, "読み取り中：a.pdf")
+    assert w.busy_text.text() == "読み取り中：a.pdf　12ページ中5ページ目を読み取っています"
+    assert w.busy_bar.maximum() == 12 and w.busy_bar.value() == 4
+
+
+def test_review_pages_are_framed_not_labelled(qtbot, ctx, splitter, tmp_path, said):
+    src = make_pdf(tmp_path / "a.pdf", [LINES, ["2ページ目"]])
+    w, t, path = _window(qtbot, ctx, splitter, [src])
+    qtbot.waitUntil(lambda: w.current is not None and _idle(w), timeout=20000)
+    w.current.doc.pages[1].reasons.append("赤い印（印影）があるかもしれません")
+    w.show_job(w.current)
+    assert [w.thumbs.item(i).text() for i in range(2)] == ["1", "2"]  # 「見て」は出さない
+    assert "赤い印" in w.thumbs.item(1).toolTip() and not w.thumbs.item(0).toolTip()
+    w.go_page(1)
+    assert "見たほうがよいページ" in w.page_note.text()
+    w.go_page(0)
+    assert w.page_note.text() == ""
+
+
+def test_fast_mode_review_tagged_mask_and_reexport(qtbot, ctx, splitter, tmp_path, said):
+    from shin_tokumei.ui.pdf_window import STATUS_STALE
+
+    src = make_pdf(tmp_path / "訴状.pdf", [LINES])
+    w, t, path = _window(qtbot, ctx, splitter, [src], fast=True)
+    qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
+    assert not w.side.isVisibleTo(w)  # fastモードでは右の一覧を出さない
+    assert w.current is w.jobs[0] and w.mask_button.isEnabled() and w.export_button.isEnabled()
+    assert w.export_button.text() == "このPDFを書き出し直す"
+    first = w.jobs[0].output
+
+    # タグ付きで手のマスク（置換表にない語は足してから）
+    sym = w.add_new_tag("鈴木一郎", "氏名")
+    assert sym and t.find("鈴木一郎").symbol == sym
+    assert any(s == sym for s, _ in w.tag_choices())
+    w.tag_button.setChecked(True)
+    w.tag_combo.setCurrentIndex(w.tag_combo.findData(sym))
+    page = w.current.doc.pages[0]
+    k = page.text.index("被告")
+    bx = [c.bbox for c in page.chars[k:k + 2]]
+    w._on_mask_drawn(QRectF(QPointF(min(b[0] for b in bx), min(b[1] for b in bx)),
+                            QPointF(max(b[2] for b in bx), max(b[3] for b in bx))))  # 「被告」の上に描く
+    assert w.current.masks[-1].symbol == sym
+    w.plain_button.setChecked(True)
+    w._on_mask_drawn(QRectF(300, 640, 80, 20))
+    assert w.current.masks[-1].symbol is None
+    w._on_mask_relabel(1, "氏A名A")
+    assert w.current.masks[1].label == "【氏A名A】"
+    assert w.status[id(w.jobs[0])] == STATUS_STALE
+
+    w.export_current()
+    qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
+    assert w.jobs[0].output == first and "置き換えました" in said["info"][-1]  # 同じファイルを書き直す
+    assert len(list((tmp_path / "匿名化済み").iterdir())) == 1
+    text = pymupdf.open(str(first))[0].get_text()
+    assert f"【{sym}】【氏名A】さん" in text and "被告" not in text and "山田" not in text
+
+
+def test_auto_box_can_be_moved_and_reset(qtbot, ctx, splitter, tmp_path, said):
+    from shin_tokumei.ui.pdf_window import BoxItem
+
+    src = make_pdf(tmp_path / "a.pdf", [LINES])
+    w, t, path = _window(qtbot, ctx, splitter, [src])
+    qtbot.waitUntil(lambda: w.current is not None and _idle(w), timeout=20000)
+    boxes = [i for i in w.view.scene().items() if isinstance(i, BoxItem) and i.ref[0] == "hit"]
+    assert boxes
+    ref = boxes[0].ref
+    r = boxes[0].rect()
+    w._on_box_changed(ref, r.adjusted(-2, -2, 4, 2))  # 大きくした
+    assert w.current.box_edits[ref[1]] == (r.left() - 2, r.top() - 2, r.right() + 4, r.bottom() + 2)
+    moved = [i for i in w.view.scene().items() if isinstance(i, BoxItem) and i.ref == ref]
+    assert moved and moved[0].data(1)
+    w._on_box_reset(ref[1])
+    assert not w.current.box_edits
+
+    # 小さくして文字が外れたら、書き出す前に知らせる
+    w._on_box_changed(ref, QRectF(r.left(), r.top(), 1, 1))
+    for i in range(w.fuzzy_list.count()):
+        w.fuzzy_list.item(i).setSelected(True)
+    w.fuzzy_other()
+    monkey_confirms = len(said["confirm"])
+    w.export_current()
+    assert any("外れている" in c for c in said["confirm"][monkey_confirms:])
+    qtbot.waitUntil(lambda: _idle(w), timeout=20000)
+
+
+def test_box_item_drag_resizes(qtbot):
+    from shin_tokumei.ui.pdf_window import BoxItem, PageView
+
+    view = PageView()
+    qtbot.addWidget(view)
+    seen = []
+    view.box_changed.connect(lambda ref, r: seen.append((ref, r)))
+    item = BoxItem(QRectF(10, 10, 40, 20), ("mask", 0), view)
+    view.scene().addItem(item)
+    assert item._edges_at(QPointF(50, 20)) == "r" and item._edges_at(QPointF(30, 20)) == ""
+
+    class Ev:
+        def __init__(self, pos):
+            self._p = pos
+
+        def button(self):
+            from PyQt6.QtCore import Qt
+
+            return Qt.MouseButton.LeftButton
+
+        def pos(self):
+            return self._p
+
+        def scenePos(self):
+            return self._p
+
+        def accept(self):
+            pass
+
+    item.mousePressEvent(Ev(QPointF(50, 20)))  # 右の端をつかんで広げる
+    item.mouseMoveEvent(Ev(QPointF(60, 20)))
+    item.mouseReleaseEvent(Ev(QPointF(60, 20)))
+    assert seen and seen[-1][1] == QRectF(10, 10, 50, 20)
+    item.mousePressEvent(Ev(QPointF(30, 20)))  # 中をつかんで動かす
+    item.mouseMoveEvent(Ev(QPointF(35, 25)))
+    item.mouseReleaseEvent(Ev(QPointF(35, 25)))
+    assert seen[-1][1] == QRectF(15, 15, 50, 20)

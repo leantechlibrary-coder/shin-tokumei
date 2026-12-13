@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,8 +15,7 @@ from . import applog
 from .detect import CANDIDATE, TABLE, DictionaryError, Hit, key_of, names_in_filename
 from .office import OfficeDoc, OfficeError, OfficeLeftover, Replacer, anonymize_with_notes, find_leftovers, read_office
 from .pdf_anon import AnonSession, default_output_dir, filename_leftovers, output_name
-from .paths import unique_path
-from .secure_file import atomic_write_bytes
+from .reexport import place_output
 from .table import ReplacementTable
 
 AI_NOTICE = ("文中の【氏名A】【住所B】のような【】で囲まれた語は、匿名化のための記号です。"
@@ -116,20 +114,6 @@ class OfficeExportResult:
     old_notes: list[str] = field(default_factory=list)  # 前に書き出したファイルを残したとき
 
 
-def _sha256(path: Path) -> str | None:
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
-def _same_dir(a: Path, b: Path) -> bool:
-    try:
-        return a.resolve() == b.resolve()
-    except OSError:
-        return False
-
-
 def export(job: OfficeJob, table: ReplacementTable, out_dir: Path, rejected: set[str] = frozenset()) -> OfficeExportResult:
     """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。
 
@@ -154,37 +138,11 @@ def export(job: OfficeJob, table: ReplacementTable, out_dir: Path, rejected: set
     if left:
         applog.stage("office_export_blocked")
         return OfficeExportResult(None, left)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    wanted = out_dir / f"{name}{job.path.suffix.lower()}"
-    old = job.output if job.output is not None and job.output.exists() else None
-    replaced = None
-    old_notes: list[str] = []
-    ours = (old is not None and job.output_sha is not None and _sha256(old) == job.output_sha
-            and _same_dir(old.parent, out_dir))
-    if ours and old.name == wanted.name:
-        path = old  # 前に書き出したファイルを、新しい内容で置き換える
-        replaced = old
-    else:
-        path = unique_path(wanted)
-    atomic_write_bytes(path, out)
-    if old is not None and old != path:
-        if ours:
-            try:
-                old.unlink()  # 名前が変わったとき（ファイル名の名前を置換表に足したときなど）は、前のファイルを消す
-                replaced = old
-            except OSError as e:
-                applog.error("office_export_remove_old", e)
-                old_notes.append(f"前に書き出した {old.name} を消せませんでした。古い内容（隠れていない語が"
-                                 "あるかもしれません）のままなので、使わずに消してください。")
-        elif not _same_dir(old.parent, out_dir):
-            old_notes.append(f"前にほかのフォルダへ書き出した {old.name} は、そのまま残しています。古い内容"
-                             "（隠れていない語があるかもしれません）なので、使わないでください。")
-        else:
-            old_notes.append(f"前に書き出した {old.name} は、書き出したあとに中身が変えられていたので、上書きせずに"
-                             f"残しました。新しいほうは {path.name} です。古いほうには隠れていない語があるかもしれません。")
+    wanted = Path(out_dir) / f"{name}{job.path.suffix.lower()}"
+    placed = place_output(out, wanted, job.output, job.output_sha, "office_export_remove_old")
+    path, replaced, old_notes = placed.path, placed.replaced, placed.old_notes
     job.output = path
-    job.output_sha = hashlib.sha256(out).hexdigest()
+    job.output_sha = placed.sha
     job.notes = notes
     job.replaced = replaced
     job.old_notes = old_notes

@@ -26,9 +26,9 @@ from . import applog
 from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, NormText, NumberKeys, key_of
 from .detect import check_keys as _check_keys, find_leftovers_in_text  # noqa: F401（テストと書き出しで使う）
 from .detect import known_symbols, names_in_filename
-from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
+from .paths import ANON_FOLDER_NAME, safe_filename
 from .pdf_text import PageText, PdfDoc, PdfError, _text_layer_chars, open_pdf, read_pdf
-from .secure_file import atomic_write_bytes
+from .reexport import place_output
 from .symbols import strip_brackets, wrap
 from .table import KIND_FIXED, KIND_MEI, KIND_PERSON, KIND_SEI, ReplacementTable
 
@@ -41,10 +41,25 @@ Rect = tuple[float, float, float, float]
 
 @dataclass
 class Mask:
-    """手でかけたマスク（ページの座標、ポイント）。"""
+    """手でかけたマスク（ページの座標、ポイント）。
+
+    symbol が None なら【マスク】と書く。置換表の記号（氏名A など）を入れれば、その記号を書く（タグ付き）。
+    """
 
     page: int
     rect: Rect
+    symbol: str | None = None
+
+    @property
+    def label(self) -> str:
+        return wrap(self.symbol) if self.symbol else MASK_LABEL
+
+
+BoxKey = tuple[int, int, int, int]  # 自動の箱：(ページ, 始まり, 終わり, 何行目)
+
+
+class Cancelled(Exception):
+    """利用者が「やめる」を押した。"""
 
 
 @dataclass
@@ -68,6 +83,10 @@ class PdfJob:
     masks: list[Mask] = field(default_factory=list)
     filename_names: list[str] = field(default_factory=list)
     output: Path | None = None
+    output_sha: str | None = None  # 書き出したときの中身の SHA-256（書き出し直しで置き換えてよいか見分ける）
+    box_edits: dict[BoxKey, Rect] = field(default_factory=dict)  # 利用者が動かした・大きさを変えた自動の箱
+    replaced: Path | None = None
+    old_notes: list[str] = field(default_factory=list)
 
     def all_hits(self):
         for i in sorted(self.hits):
@@ -226,9 +245,9 @@ class AnonSession:
 
 # --- 箱の位置 ---
 
-def hit_rects(page: PageText, start: int, end: int) -> list[Rect]:
-    """文字の位置 [start, end) を、行ごとの四角にまとめる。"""
-    rows: list[list[float]] = []
+def _hit_rows(page: PageText, start: int, end: int) -> list[tuple[Rect, list[Rect]]]:
+    """文字の位置 [start, end) を行ごとにまとめる：(行の四角, その行の文字の四角)。"""
+    rows: list[tuple[list[float], list[Rect]]] = []
     prev = None
     for ch in page.chars[start:end]:
         if ch.bbox is None:
@@ -241,13 +260,66 @@ def hit_rects(page: PageText, start: int, end: int) -> list[Rect]:
             same_row = abs((y0 + y1) / 2 - (py0 + py1) / 2) < h * 0.6 and x0 > px0 - h * 0.5
             same_col = abs((x0 + x1) / 2 - (px0 + px1) / 2) < max(px1 - px0, x1 - x0, 1.0) * 0.6 and y0 > py0
             if same_row or same_col:
-                r = rows[-1]
+                r, chars = rows[-1]
                 r[0], r[1], r[2], r[3] = min(r[0], x0), min(r[1], y0), max(r[2], x1), max(r[3], y1)
+                chars.append(ch.bbox)
                 prev = ch.bbox
                 continue
-        rows.append([x0, y0, x1, y1])
+        rows.append(([x0, y0, x1, y1], [ch.bbox]))
         prev = ch.bbox
-    return [tuple(r) for r in rows]
+    return [(tuple(r), chars) for r, chars in rows]
+
+
+def hit_rects(page: PageText, start: int, end: int) -> list[Rect]:
+    """文字の位置 [start, end) を、行ごとの四角にまとめる。"""
+    return [r for r, _ in _hit_rows(page, start, end)]
+
+
+HIT_PAD = 0.8  # 自動の箱は文字の四角より少し大きくする
+
+
+@dataclass
+class HitBox:
+    """自動の箱1つ（画面と書き出しで同じものを使う）。"""
+
+    key: BoxKey
+    rect: Rect  # 箱の四角（ページの座標。余白込み）
+    main: bool  # 記号を書く行か
+    moved: bool  # 利用者が動かした・大きさを変えたか
+    uncovered: bool  # 動かした結果、見つけた文字の真ん中が箱から外れているか
+
+
+def hit_boxes(page: PageText, hit: Hit, edits: dict[BoxKey, Rect] | None = None) -> list[HitBox]:
+    """見つけた語を隠す箱。動かした箱はその場所に置き、見つけた文字から外れていないかも見る。"""
+    rows = _hit_rows(page, hit.start, hit.end)
+    if not rows:
+        return []
+    main = max(range(len(rows)), key=lambda k: rows[k][0][2] - rows[k][0][0])
+    out = []
+    for k, (r, chars) in enumerate(rows):
+        key = (page.index, hit.start, hit.end, k)
+        auto = (r[0] - HIT_PAD, r[1] - HIT_PAD, r[2] + HIT_PAD, r[3] + HIT_PAD)
+        edited = (edits or {}).get(key)
+        rect = edited or auto
+        uncovered = edited is not None and not all(_center_in(c, [rect]) for c in chars)
+        out.append(HitBox(key, rect, k == main, edited is not None, uncovered))
+    return out
+
+
+def moved_off_boxes(job: PdfJob, table: ReplacementTable, rejected: set[str]) -> list[int]:
+    """動かした箱のうち、見つけた文字の真ん中が外れているもののページ。書き出す前に知らせる。"""
+    if job.doc is None or not job.box_edits:
+        return []
+    det = Detector(table, rejected, use_fuzzy=False, use_candidates=False)
+    pages = []
+    for p in job.doc.pages:
+        if not any(k[0] == p.index for k in job.box_edits):
+            continue
+        for h in det.detect(p.text):
+            if h.status == TABLE and any(b.uncovered for b in hit_boxes(p, h, job.box_edits)):
+                pages.append(p.index)
+                break
+    return pages
 
 
 def _center_in(b: Rect, rects: list[Rect]) -> bool:
@@ -255,8 +327,17 @@ def _center_in(b: Rect, rects: list[Rect]) -> bool:
     return any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in rects)
 
 
-def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect]) -> list[tuple[str, Rect]]:
-    """文字の層に付け直す行：(置換した文字, その行の四角)。"""
+def _mask_at(b: Rect, masks: list[tuple[Rect, str]]) -> str | None:
+    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    for r, label in masks:
+        if r[0] <= cx <= r[2] and r[1] <= cy <= r[3]:
+            return label
+    return None
+
+
+def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect] | list[tuple[Rect, str]]) -> list[tuple[str, Rect]]:
+    """文字の層に付け直す行：(置換した文字, その行の四角)。masks は四角か (四角, 書く文字)。"""
+    masks = [m if isinstance(m[0], tuple) else (m, MASK_LABEL) for m in masks]
     at_start = {h.start: h for h in hits}
     inside = [False] * len(page.chars)
     for h in hits:
@@ -265,7 +346,7 @@ def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect]) -> list[t
     lines: list[tuple[str, Rect]] = []
     buf: list[str] = []
     boxes: list[Rect] = []
-    in_mask = False
+    in_mask: str | bool = False
 
     def flush():
         nonlocal buf, boxes
@@ -286,10 +367,10 @@ def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect]) -> list[t
             in_mask = False
         elif inside[k]:
             pass
-        elif masks and _center_in(ch.bbox, masks):
-            if not in_mask:
-                buf.append(MASK_LABEL)
-            in_mask = True
+        elif masks and (label := _mask_at(ch.bbox, masks)) is not None:
+            if in_mask != label:
+                buf.append(label)
+            in_mask = label
             boxes.append(ch.bbox)
             continue
         else:
@@ -363,6 +444,8 @@ class ExportResult:
     output: Path | None
     leftovers: list[Leftover]
     filename_warnings: list[str] = field(default_factory=list)
+    replaced: Path | None = None  # 前に書き出したファイルを、新しいものに置き換えたとき
+    old_notes: list[str] = field(default_factory=list)  # 前に書き出したファイルを残したとき
 
 
 def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ()) -> str:
@@ -435,7 +518,7 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
             if progress:
                 progress(p.index, n)
             hits = [h for h in det.detect(p.text) if h.status == TABLE]
-            masks = [m.rect for m in job.masks if m.page == p.index]
+            masks = [(m.rect, m.label) for m in job.masks if m.page == p.index]
             img = Image.fromarray(render(src[p.index], dpi))
             W, H = img.size
 
@@ -444,14 +527,10 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
                         min(W - 1, int((r[2] + pad) * scale + 0.999)), min(H - 1, int((r[3] + pad) * scale + 0.999)))
 
             for h in hits:
-                rects = hit_rects(p, h.start, h.end)
-                if not rects:
-                    continue
-                main = max(range(len(rects)), key=lambda k: rects[k][2] - rects[k][0])
-                for k, r in enumerate(rects):
-                    draw_box(img, px(r), wrap(h.symbol) if k == main else None)
-            for r in masks:
-                draw_box(img, px(r, 0), MASK_LABEL)
+                for b in hit_boxes(p, h, job.box_edits):
+                    draw_box(img, px(b.rect, 0), wrap(h.symbol) if b.main else None)
+            for r, label in masks:
+                draw_box(img, px(r, 0), label)
             images.append(img)
 
             page = out.new_page(width=p.width, height=p.height)
@@ -480,7 +559,7 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
 
 
 def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], ocr_engine,
-            dpi: int = EXPORT_DPI) -> list[Leftover]:
+            dpi: int = EXPORT_DPI, progress: Callable[[int, int], None] | None = None) -> list[Leftover]:
     """書き出す前の確かめ直し：付け直した文字の層と、画像（OCR）の両方を見る。"""
     import numpy as np
     import pymupdf
@@ -510,6 +589,8 @@ def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], oc
     if ocr_engine is not None:
         s = 72.0 / dpi
         for i, img in enumerate(images):
+            if progress:
+                progress(i, len(images))
             for line in ocr_engine.recognize(np.asarray(img.convert("RGB"))):
                 for word, a, b in find_leftovers_in_text(line.text, keys, rejected, symbols):
                     boxes = line.char_boxes or []
@@ -538,9 +619,8 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
     data, images = build_pdf(job, table, set(rejected), dpi,
                              (lambda i, n: progress("作っています", i, n)) if progress else None)
     applog.stage("pdf_export_recheck")
-    if progress:
-        progress("確かめ直しています", 0, 1)
-    left = recheck(data, images, table, set(rejected), ocr_engine, dpi)
+    left = recheck(data, images, table, set(rejected), ocr_engine, dpi,
+                   (lambda i, n: progress("確かめ直しています", i, n)) if progress else None)
     name = output_name(job.path.stem, table, job.filename_names)
     warn = filename_leftovers(name, table, [n for n in job.filename_names if key_of(n) not in rejected])
     for w in warn:
@@ -548,12 +628,11 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
     if left:
         applog.stage("pdf_export_blocked")
         return ExportResult(None, left)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = unique_path(out_dir / f"{name}.pdf")
-    atomic_write_bytes(path, data)
-    job.output = path
+    placed = place_output(data, out_dir / f"{name}.pdf", job.output, job.output_sha, "pdf_export_remove_old")
+    job.output, job.output_sha = placed.path, placed.sha
+    job.replaced, job.old_notes = placed.replaced, placed.old_notes
     applog.stage("pdf_export_done")
-    return ExportResult(path, [])
+    return ExportResult(placed.path, [], replaced=placed.replaced, old_notes=placed.old_notes)
 
 
 def unresolved_fuzzy(job: PdfJob, table: ReplacementTable, rejected: set[str]) -> list[Leftover]:

@@ -243,10 +243,22 @@ def test_manual_mask_removes_text_from_text_layer(tmp_path, splitter):
 
 def test_no_overwrite(tmp_path, splitter):
     r1, t, job = _export_all(tmp_path, splitter)
-    r2 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())
+    other = PdfJob(job.path, doc=job.doc, filename_names=job.filename_names)  # 別の作業（前に書き出したものではない）
+    r2 = export(other, t, tmp_path / "匿名化済み", FakeOcr(), set())
     assert r2.output.name == "氏A名A_訴状(2).pdf"
     assert r1.output.exists()
     assert not [p for p in (tmp_path / "匿名化済み").iterdir() if p.name.endswith(".tmp")]
+
+
+def test_reexport_replaces_only_our_untouched_file(tmp_path, splitter):
+    r1, t, job = _export_all(tmp_path, splitter)
+    job.masks.append(Mask(0, (10, 10, 60, 30)))
+    r2 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())  # 同じ作業の書き出し直しは置き換える
+    assert r2.output == r1.output and r2.replaced == r1.output and not r2.old_notes
+    assert len(list((tmp_path / "匿名化済み").iterdir())) == 1
+    r2.output.write_bytes(r2.output.read_bytes() + b"%edited")  # 書き出したあとに直されたら残す
+    r3 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())
+    assert r3.output.name == "氏A名A_訴状(2).pdf" and r3.old_notes and r1.output.exists()
 
 
 def test_output_name(splitter):
@@ -422,3 +434,45 @@ def test_describe_block_says_what_stopped_export():
     assert "1文字だけ違う語（山田太朗）" in msg and "確認しながら匿名化" in msg
     msg = describe_block([Leftover("画像", 1, (0, 0, 1, 1), "山田"), Leftover("ファイル名", None, None, "鈴木花子")])
     assert "ファイル名に名前（鈴木花子）" in msg and "2ページ" in msg
+
+
+def test_tagged_mask_writes_symbol_in_image_and_text_layer(tmp_path, splitter):
+    r1, t, job = _export_all(tmp_path, splitter)
+    job.masks.append(Mask(0, (300, 700, 420, 730), symbol="氏A名A"))
+    job.masks.append(Mask(0, (300, 740, 420, 770)))
+    lines = pdf_anon.replaced_lines(job.doc.pages[0], [], [(m.rect, m.label) for m in job.masks])
+    words = [w for w, _ in lines]
+    assert all("【" not in w or w in ("【氏A名A】", "【マスク】") for w in words)
+    assert Mask(0, (0, 0, 1, 1), "電話番号A").label == "【電話番号A】" and Mask(0, (0, 0, 1, 1)).label == "【マスク】"
+
+
+def test_replaced_lines_uses_mask_labels(splitter):
+    from shin_tokumei.core.pdf_text import Char, PageText
+
+    chars = [Char(c, (10 + 10 * i, 10, 20 + 10 * i, 20)) for i, c in enumerate("甲乙丙丁")]
+    page = PageText(0, 200, 100, chars, "text")
+    lines = pdf_anon.replaced_lines(page, [], [((9, 9, 31, 21), "【氏名A】"), ((31, 9, 51, 21), "【マスク】")])
+    assert lines[0][0] == "【氏名A】【マスク】"
+    assert pdf_anon.replaced_lines(page, [], [(9, 9, 31, 21)])[0][0] == "【マスク】丙丁"  # 四角だけでも動く
+
+
+def test_moved_box_is_used_and_uncovering_is_reported(tmp_path, splitter):
+    r1, t, job = _export_all(tmp_path, splitter)
+    from shin_tokumei.core.detect import Detector
+
+    p = job.doc.pages[0]
+    h = next(h for h in Detector(t, set(), use_fuzzy=False, use_candidates=False).detect(p.text) if h.status == TABLE)
+    b = pdf_anon.hit_boxes(p, h)[0]
+    assert not b.moved and not b.uncovered
+    bigger = (b.rect[0] - 3, b.rect[1] - 3, b.rect[2] + 3, b.rect[3] + 3)
+    job.box_edits[b.key] = bigger
+    nb = pdf_anon.hit_boxes(p, h, job.box_edits)[0]
+    assert nb.rect == bigger and nb.moved and not nb.uncovered
+    assert pdf_anon.moved_off_boxes(job, t, set()) == []
+    job.box_edits[b.key] = (b.rect[0], b.rect[1], b.rect[0] + 2, b.rect[1] + 2)  # 小さくして文字が外れた
+    assert pdf_anon.hit_boxes(p, h, job.box_edits)[0].uncovered
+    assert pdf_anon.moved_off_boxes(job, t, set()) == [0]
+    # 文字の層は箱の場所にかかわらず置き換える（書き出す前の確かめ直しも文字の層を見る）
+    r2 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())
+    assert r2.output is not None
+    assert "山田" not in pymupdf.open(str(r2.output))[0].get_text()
