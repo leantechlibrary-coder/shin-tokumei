@@ -22,7 +22,6 @@ from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, pyqtSign
 from PyQt6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QButtonGroup,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -81,9 +80,8 @@ STATUS_ERROR = "エラー"
 STATUS_CANCELLED = "やめました"
 
 ORANGE = QColor(255, 140, 0)
-NEW_TAG = "＋ 新しい語を足す…"
-MASK_ONLY = "マスクだけ"
-TAGGED = "タグ付き"
+NEW_TAG = "新しい語句として登録…"
+MASK_HINT = f"囲むと{MASK_LABEL}になります。右クリックで記号を付けたり、新しい語句を登録したりできます。"
 
 
 def default_ocr_factory():
@@ -270,6 +268,7 @@ class PageView(QGraphicsView):
     mask_drawn = pyqtSignal(QRectF)
     mask_remove = pyqtSignal(int)  # マスクの番号
     mask_relabel = pyqtSignal(int, object)  # マスクの番号, 記号（None なら【マスク】）
+    mask_register = pyqtSignal(int)  # マスクの番号：新しい語句を登録して、その記号を付ける
     box_changed = pyqtSignal(object, QRectF)  # ("hit", 鍵) か ("mask", 番号), 新しい四角
     box_reset = pyqtSignal(object)  # 自動の箱を元の場所に戻す
 
@@ -340,17 +339,15 @@ class PageView(QGraphicsView):
         menu = QMenu(self)
         kind, ref = box.ref
         if kind == "mask":
-            remove = menu.addAction("このマスクを消す")
-            plain = menu.addAction(f"{MASK_LABEL}にする")
-            sub = menu.addMenu("タグを付ける")
-            tags = {sub.addAction(label): symbol for symbol, label in self.tag_choices()}
+            acts = fill_mask_menu(menu, self.tag_choices(), box.data(2))
             act = menu.exec(e.globalPos())
-            if act is remove:
+            what = acts.get(act)
+            if what == "new":
+                self.mask_register.emit(ref)
+            elif what == "remove":
                 self.mask_remove.emit(ref)
-            elif act is plain:
-                self.mask_relabel.emit(ref, None)
-            elif act in tags:
-                self.mask_relabel.emit(ref, tags[act])
+            elif what is not None:
+                self.mask_relabel.emit(ref, what[1])
         else:
             reset = menu.addAction("元の場所に戻す")
             reset.setEnabled(bool(box.data(1)))
@@ -358,12 +355,29 @@ class PageView(QGraphicsView):
                 self.box_reset.emit(ref)
 
 
+def fill_mask_menu(menu: QMenu, tags: list[tuple[str, str]], current: str | None) -> dict:
+    """手のマスクの右クリックの中身。上から：新しい語句の登録、【マスク】、置換表の記号、消す。
+
+    返すのは {項目: "new" / "remove" / ("tag", 記号 か None)}。いまの付け方に印を付ける。
+    """
+    acts: dict = {menu.addAction(NEW_TAG): "new"}
+    menu.addSeparator()
+    for symbol, label in [(None, f"{MASK_LABEL}（記号なし）")] + list(tags):
+        a = menu.addAction(label)
+        a.setCheckable(True)
+        a.setChecked(symbol == current)
+        acts[a] = ("tag", symbol)
+    menu.addSeparator()
+    acts[menu.addAction("このマスクを消す")] = "remove"
+    return acts
+
+
 class NewTagDialog(QDialog):
-    """タグ付きのマスクで、置換表にない語を足す。画像の中の字は読めないので、隠す語を打ってもらう。"""
+    """手のマスクに付ける記号のために、置換表にない語を足す。画像の中の字は読めないので、隠す語を打ってもらう。"""
 
     def __init__(self, parent=None, kind: str = CANDIDATE_KINDS[0]):
         super().__init__(parent)
-        self.setWindowTitle("新しい語を足す")
+        self.setWindowTitle("新しい語句として登録")
         layout = QVBoxLayout(self)
         note = QLabel("隠す場所に写っている語を打ってください。置換表に入り、記号（氏名C など）が付きます。"
                       "ほかのページやPDFでも、文字として読めるところは自動で隠れます。")
@@ -378,7 +392,7 @@ class NewTagDialog(QDialog):
         form.addRow("語", self.real_edit)
         layout.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("足す")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("登録する")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("やめる")
         buttons.accepted.connect(self._ok)
         buttons.rejected.connect(self.reject)
@@ -389,7 +403,7 @@ class NewTagDialog(QDialog):
 
     def _ok(self) -> None:
         if not self.real_edit.text().strip():
-            messages.info(self, "新しい語", "隠す語を打ってください。")
+            messages.info(self, "新しい語句として登録", "隠す語を打ってください。")
             return
         self.accept()
 
@@ -512,30 +526,23 @@ class PdfWindow(QWidget):
         self.mask_button = QPushButton("手でマスク")
         self.mask_button.setCheckable(True)
         self.mask_button.toggled.connect(self._on_mask_mode)
-        # 手でマスクの書き方：「マスクだけ」（【マスク】）か「タグ付き」（置換表の記号）
-        self.plain_button = QPushButton(MASK_ONLY)
-        self.tag_button = QPushButton(TAGGED)
-        self.mask_kind = QButtonGroup(self)
-        for b in (self.plain_button, self.tag_button):
-            b.setCheckable(True)
-            self.mask_kind.addButton(b)
-        self.plain_button.setChecked(True)
-        self.tag_combo = QComboBox()
-        self.tag_combo.setMinimumWidth(170)
-        self.tag_combo.activated.connect(self._on_tag_activated)
-        self.tag_button.toggled.connect(lambda on: self.tag_combo.setEnabled(on))
-        self.tag_combo.setEnabled(False)
-        self._tag_index = 0
+        self.mask_button.setToolTip(MASK_HINT)
+        self.mask_hint = QLabel(MASK_HINT)
+        self.mask_hint.setWordWrap(True)
+        self.mask_hint.setStyleSheet("color: #555;")
+        self.mask_hint.setVisible(False)
         for w in (self.prev_button, self.next_button, self.page_label):
             tools.addWidget(w)
         tools.addStretch(1)
-        for w in (self.zoom_out, self.zoom_in, self.mask_button, self.plain_button, self.tag_button, self.tag_combo):
+        for w in (self.zoom_out, self.zoom_in, self.mask_button):
             tools.addWidget(w)
         cl.addLayout(tools)
+        cl.addWidget(self.mask_hint)
         self.view = PageView()
         self.view.mask_drawn.connect(self._on_mask_drawn)
         self.view.mask_remove.connect(self._on_mask_remove)
         self.view.mask_relabel.connect(self._on_mask_relabel)
+        self.view.mask_register.connect(self._on_mask_register)
         self.view.box_changed.connect(self._on_box_changed)
         self.view.box_reset.connect(self._on_box_reset)
         self.view.tag_choices = self.tag_choices
@@ -636,7 +643,6 @@ class PdfWindow(QWidget):
             # fastモードでは右の一覧は出さない（見たほうがよいページは左のサムネの橙の枠で示す）。
             # 書き出したあとに開いて、手でマスクや箱を直して書き出し直せる。
             self.side.setVisible(False)
-        self._refresh_tags()
 
     # --- 状態の表示 ---
 
@@ -689,9 +695,8 @@ class PdfWindow(QWidget):
         self._busy = busy
         for w in (self.export_button, self.same_button, self.other_button, self.accept_button,
                   self.reject_button, self.not_number_button, self.mask_button, self.out_button,
-                  self.out_reset_button, self.file_combo, self.plain_button, self.tag_button):
+                  self.out_reset_button, self.file_combo):
             w.setEnabled(not busy)
-        self.tag_combo.setEnabled(not busy and self.tag_button.isChecked())
         self.view.setInteractive(not busy)  # 書き出しの間は箱を動かせない（書き出す中身が途中で変わらないように）
         if not busy and not self._threads:
             self._hide_busy()
@@ -956,6 +961,7 @@ class PdfWindow(QWidget):
             r = m.rect
             rect = QRectF(r[0], r[1], r[2] - r[0], r[3] - r[1])
             item = self._box(scene, rect, ("mask", i), QPen(QColor(120, 60, 170), 1.0, Qt.PenStyle.DashLine))
+            item.setData(2, m.symbol)  # 右クリックで、いまの付け方に印を付ける
             self._label(scene, rect, m.label, font, item)
         scene.setSceneRect(QRectF(0, 0, page.width, page.height))
 
@@ -1037,7 +1043,6 @@ class PdfWindow(QWidget):
             if self.status[id(j)] == STATUS_DONE and _hit_sig(j) != before:
                 self.status[id(j)] = STATUS_STALE  # 書き出したあとに隠す場所が変わった
         self._refresh_files()
-        self._refresh_tags()
         self.refresh_lists()
         self.draw_page()
 
@@ -1094,6 +1099,7 @@ class PdfWindow(QWidget):
 
     def _on_mask_mode(self, on: bool) -> None:
         self.view.set_mask_mode(on)
+        self.mask_hint.setVisible(on)
 
     def tag_choices(self) -> list[tuple[str, str]]:
         """タグに使える置換表の記号：(記号, 見出し)。同じ記号は1つにまとめる。"""
@@ -1103,37 +1109,8 @@ class PdfWindow(QWidget):
                 seen[e.symbol] = f"{wrap(e.symbol)}　{e.real}"
         return list(seen.items())
 
-    def _refresh_tags(self) -> None:
-        cur = self.current_tag()
-        self.tag_combo.blockSignals(True)
-        self.tag_combo.clear()
-        for symbol, label in self.tag_choices():
-            self.tag_combo.addItem(label, symbol)
-        self.tag_combo.addItem(NEW_TAG, None)
-        i = self.tag_combo.findData(cur) if cur else -1
-        self._tag_index = i if i >= 0 else 0
-        self.tag_combo.setCurrentIndex(self._tag_index)
-        self.tag_combo.blockSignals(False)
-
-    def current_tag(self) -> str | None:
-        if not hasattr(self, "tag_combo"):
-            return None
-        return self.tag_combo.currentData()
-
-    def _on_tag_activated(self, index: int) -> None:
-        if self.tag_combo.itemData(index) is not None:
-            self._tag_index = index
-            return
-        symbol = self.add_new_tag()
-        if symbol is None:
-            self.tag_combo.setCurrentIndex(self._tag_index)
-            return
-        i = self.tag_combo.findData(symbol)
-        self._tag_index = max(i, 0)
-        self.tag_combo.setCurrentIndex(self._tag_index)
-
     def add_new_tag(self, real: str | None = None, kind: str | None = None) -> str | None:
-        """置換表に語を足して、その記号を返す（タグ付きのマスクで使う）。"""
+        """置換表に語を足して、その記号を返す（手のマスクに記号を付けるときに使う）。"""
         if real is None:
             dlg = NewTagDialog(self)
             if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -1142,7 +1119,7 @@ class PdfWindow(QWidget):
         try:
             self.session.accept(real, kind or CANDIDATE_KINDS[0])
         except ValueError as e:
-            messages.warn(self, "新しい語", str(e))
+            messages.warn(self, "新しい語句として登録", str(e))
             return None
         entry = self.session.find(real)
         if entry is None:
@@ -1150,13 +1127,10 @@ class PdfWindow(QWidget):
         self._after_change()
         return entry.symbol
 
-    def _mask_symbol(self) -> str | None:
-        return self.current_tag() if self.tag_button.isChecked() else None
-
     def _on_mask_drawn(self, r: QRectF) -> None:
         if self.current is None:
             return
-        self.current.masks.append(Mask(self.page_index, (r.left(), r.top(), r.right(), r.bottom()), self._mask_symbol()))
+        self.current.masks.append(Mask(self.page_index, (r.left(), r.top(), r.right(), r.bottom())))
         self._edited()
 
     def _on_mask_remove(self, idx: int) -> None:
@@ -1167,6 +1141,16 @@ class PdfWindow(QWidget):
     def _on_mask_relabel(self, idx: int, symbol) -> None:
         if self.current is not None and 0 <= idx < len(self.current.masks):
             self.current.masks[idx].symbol = symbol
+            self._edited()
+
+    def _on_mask_register(self, idx: int) -> None:
+        """右クリックの「新しい語句として登録…」：語を打ってもらって置換表に足し、その記号をこのマスクに付ける。"""
+        job = self.current
+        if job is None or self._busy or not 0 <= idx < len(job.masks):
+            return
+        symbol = self.add_new_tag()
+        if symbol is not None and job is self.current and idx < len(job.masks):
+            job.masks[idx].symbol = symbol
             self._edited()
 
     def _on_box_changed(self, ref, r: QRectF) -> None:

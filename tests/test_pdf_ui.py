@@ -218,7 +218,10 @@ def test_review_pages_are_framed_not_labelled(qtbot, ctx, splitter, tmp_path, sa
     assert w.page_note.text() == ""
 
 
-def test_fast_mode_review_tagged_mask_and_reexport(qtbot, ctx, splitter, tmp_path, said):
+def test_fast_mode_review_tagged_mask_and_reexport(qtbot, ctx, splitter, tmp_path, said, monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+
+    from shin_tokumei.ui import pdf_window
     from shin_tokumei.ui.pdf_window import STATUS_STALE
 
     src = make_pdf(tmp_path / "訴状.pdf", [LINES])
@@ -229,22 +232,31 @@ def test_fast_mode_review_tagged_mask_and_reexport(qtbot, ctx, splitter, tmp_pat
     assert w.export_button.text() == "このPDFを書き出し直す"
     first = w.jobs[0].output
 
-    # タグ付きで手のマスク（置換表にない語は足してから）
-    sym = w.add_new_tag("鈴木一郎", "氏名")
-    assert sym and t.find("鈴木一郎").symbol == sym
-    assert any(s == sym for s, _ in w.tag_choices())
-    w.tag_button.setChecked(True)
-    w.tag_combo.setCurrentIndex(w.tag_combo.findData(sym))
+    # 囲むと【マスク】。右クリックの「新しい語句として登録…」で語を足して、その記号を付ける
+    assert not hasattr(w, "tag_button") and not hasattr(w, "plain_button")
     page = w.current.doc.pages[0]
     k = page.text.index("被告")
     bx = [c.bbox for c in page.chars[k:k + 2]]
     w._on_mask_drawn(QRectF(QPointF(min(b[0] for b in bx), min(b[1] for b in bx)),
                             QPointF(max(b[2] for b in bx), max(b[3] for b in bx))))  # 「被告」の上に描く
-    assert w.current.masks[-1].symbol == sym
-    w.plain_button.setChecked(True)
+    assert w.current.masks[-1].symbol is None
+    w.mask_button.setChecked(True)
+    assert w.mask_hint.isVisibleTo(w) and "右クリック" in w.mask_hint.text()
+    monkeypatch.setattr(pdf_window.NewTagDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
+    w.view.mask_register.emit(0)  # やめたら何も変わらない
+    assert w.current.masks[0].symbol is None and t.find("鈴木一郎") is None
+    monkeypatch.setattr(pdf_window.NewTagDialog, "exec", lambda self: QDialog.DialogCode.Accepted)
+    monkeypatch.setattr(pdf_window.NewTagDialog, "values", lambda self: ("鈴木一郎", "氏名"))
+    w.view.mask_register.emit(0)
+    sym = t.find("鈴木一郎").symbol
+    assert w.current.masks[0].symbol == sym
+    from shin_tokumei.ui.pdf_window import BoxItem
+    item = next(i for i in w.view.scene().items() if isinstance(i, BoxItem) and i.ref == ("mask", 0))
+    assert item.data(2) == sym  # 右クリックの印に使う
+    assert any(s == sym for s, _ in w.tag_choices())
     w._on_mask_drawn(QRectF(300, 640, 80, 20))
     assert w.current.masks[-1].symbol is None
-    w._on_mask_relabel(1, "氏A名A")
+    w.view.mask_relabel.emit(1, "氏A名A")
     assert w.current.masks[1].label == "【氏A名A】"
     assert w.status[id(w.jobs[0])] == STATUS_STALE
 
@@ -321,3 +333,18 @@ def test_box_item_drag_resizes(qtbot):
     item.mouseMoveEvent(Ev(QPointF(35, 25)))
     item.mouseReleaseEvent(Ev(QPointF(35, 25)))
     assert seen[-1][1] == QRectF(15, 15, 50, 20)
+
+
+def test_mask_menu_puts_new_word_first(qtbot):
+    from PyQt6.QtWidgets import QMenu
+
+    from shin_tokumei.ui.pdf_window import NEW_TAG, fill_mask_menu
+
+    menu = QMenu()
+    acts = fill_mask_menu(menu, [("氏A名A", "【氏A名A】　山田太郎"), ("電話番号A", "【電話番号A】　03-0000-0000")], "氏A名A")
+    texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+    assert texts == [NEW_TAG, "【マスク】（記号なし）", "【氏A名A】　山田太郎", "【電話番号A】　03-0000-0000",
+                     "このマスクを消す"]
+    checked = [acts[a] for a in menu.actions() if a.isChecked()]
+    assert checked == [("tag", "氏A名A")]
+    assert sorted(v for v in acts.values() if isinstance(v, str)) == ["new", "remove"]
