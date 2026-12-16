@@ -7,6 +7,7 @@
     山田花子 → 氏A名B（名B として 花子 が入る）
     分けられない名前 → 氏名A
 連番は種類ごとに、今ある記号のうち一番大きいものの次を使う（Zの次はAA）。
+人名の氏・名・氏名は、互いにまだ使っていない文字を使う（【氏名C】と【氏C名A】を並べない）。
 """
 
 from __future__ import annotations
@@ -130,21 +131,29 @@ class ReplacementTable:
                 best = max(best, sym.number_for(letters))
         return best
 
-    def _next_sei(self) -> str:
-        def pick(s):
-            p = sym.parse_person(s)
-            return p[0] if p else None
+    def _sei_max(self) -> int:
+        return self._max_number(lambda s: (sym.parse_person(s) or (None, None))[0])
 
-        return sym.letters_for(self._max_number(pick) + 1)
+    def _mei_max(self) -> int:
+        return self._max_number(lambda s: (sym.parse_person(s) or (None, None))[1])
+
+    def _whole_max(self) -> int:
+        return self._max_number(lambda s: sym.parse_labeled(s, LABELS[KIND_PERSON]))
+
+    # 人名の連番は、氏・名・氏名（分けられない名前）で同じ文字を使わない。
+    # 【氏名C】と【氏C名A】が並ぶと別の人なのに同じCに見えて取り違えやすいため。
+    def _next_sei(self) -> str:
+        return sym.letters_for(max(self._sei_max(), self._whole_max()) + 1)
 
     def _next_mei(self) -> str:
-        def pick(s):
-            p = sym.parse_person(s)
-            return p[1] if p else None
+        return sym.letters_for(max(self._mei_max(), self._whole_max()) + 1)
 
-        return sym.letters_for(self._max_number(pick) + 1)
+    def _next_whole(self) -> str:
+        return sym.letters_for(max(self._sei_max(), self._mei_max(), self._whole_max()) + 1)
 
     def _next_labeled(self, label: str) -> str:
+        if label == LABELS[KIND_PERSON]:
+            return self._next_whole()
         return sym.letters_for(self._max_number(lambda s: sym.parse_labeled(s, label)) + 1)
 
     def _letters_of_part(self, real: str, kind: str) -> str | None:

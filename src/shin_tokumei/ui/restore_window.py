@@ -28,6 +28,7 @@ from ..core import applog
 from ..core.restore import CHANGED, EXACT, MARK, UNKNOWN, Restorer, RestoreResult
 from ..core.table import ReplacementTable
 from . import clipboard_guard
+from .screen import fit_to_screen
 
 NOTICE = ("AIが作った文章を左に貼り付けてください。右に実名へ戻した文章が出ます。"
           "色の付いたところは目で確かめてから使ってください。")
@@ -122,7 +123,6 @@ class RestoreWindow(QWidget):
         self.restorer = Restorer(table)
         self.result = RestoreResult()
         self.setWindowTitle(f"AI生成の匿名文を戻す　{table.case_name}")
-        self.resize(1100, 720)
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(300)
@@ -192,6 +192,7 @@ class RestoreWindow(QWidget):
 
     def start(self) -> None:
         applog.stage("restore_open")
+        fit_to_screen(self, 1100, 720)
         self.show()
 
     # ---- 戻す ---------------------------------------------------------

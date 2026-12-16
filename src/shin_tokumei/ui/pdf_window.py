@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QGraphicsItem,
     QGraphicsRectItem,
     QGraphicsScene,
@@ -40,6 +41,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -66,6 +68,7 @@ from ..core.pdf_text import PdfError, open_pdf
 from ..core.symbols import wrap
 from ..core.table import KINDS, KIND_FIXED, ReplacementTable
 from . import messages
+from .screen import ElidedLabel, fit_to_screen
 
 FAST_NOTICE = "fastモードは目で確かめていません。書き出したPDFは、使う前に必ず目で確かめてください。"
 REVIEW_NOTICE = "書き出したPDFは目で確かめる前提です。見出しのない数字だけの口座番号や、表にも推定にも引っかからない名前は拾えません。"
@@ -455,7 +458,6 @@ class PdfWindow(QWidget):
             self.output_dir_choice = None
 
         self.setWindowTitle(f"PDFを匿名化　{table.case_name}" + ("（fast）" if fast else ""))
-        self.resize(1280, 820)
         self._build()
         self._refresh_files()
 
@@ -476,7 +478,7 @@ class PdfWindow(QWidget):
         self.busy_text.setStyleSheet("font-weight: bold;")
         bp.addWidget(self.busy_text, 1)
         self.busy_bar = QProgressBar()
-        self.busy_bar.setMinimumWidth(260)
+        self.busy_bar.setMinimumWidth(160)
         self.busy_bar.setTextVisible(True)
         bp.addWidget(self.busy_bar)
         self.busy_time = QLabel("")
@@ -518,7 +520,7 @@ class PdfWindow(QWidget):
         self.next_button = QPushButton("次のページ")
         self.next_button.clicked.connect(lambda: self.go_page(self.page_index + 1))
         self.page_label = QLabel("")
-        self.page_label.setMinimumWidth(110)
+        self.page_label.setMinimumWidth(80)
         self.zoom_out = QPushButton("縮小")
         self.zoom_out.clicked.connect(lambda: self.view.set_zoom(self.view.zoom / 1.25))
         self.zoom_in = QPushButton("拡大")
@@ -620,12 +622,20 @@ class PdfWindow(QWidget):
         self.review_list.itemClicked.connect(self._on_row_clicked)
         rl.addWidget(self.review_list)
         sl.addWidget(self.review_box, 1)
-        split.addWidget(side)
+        for lst in (self.fuzzy_list, self.cand_list, self.num_list, self.review_list):
+            lst.setMinimumHeight(60)
+        # 画面が狭くても下のボタンが隠れないよう、右の一覧は縮めるとスクロールにする
+        self.side_scroll = QScrollArea()
+        self.side_scroll.setWidget(side)
+        self.side_scroll.setWidgetResizable(True)
+        self.side_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.side_scroll.setMinimumWidth(180)
+        split.addWidget(self.side_scroll)
         split.setSizes([170, 760, 350])
         root.addWidget(split, 1)
 
         bottom = QHBoxLayout()
-        self.out_label = QLabel("")
+        self.out_label = ElidedLabel("")
         bottom.addWidget(self.out_label, 1)
         self.out_button = QPushButton("保存先を変える…")
         self.out_button.clicked.connect(self.choose_output_dir)
@@ -642,7 +652,7 @@ class PdfWindow(QWidget):
         if self.fast:
             # fastモードでは右の一覧は出さない（見たほうがよいページは左のサムネの橙の枠で示す）。
             # 書き出したあとに開いて、手でマスクや箱を直して書き出し直せる。
-            self.side.setVisible(False)
+            self.side_scroll.setVisible(False)
 
     # --- 状態の表示 ---
 
@@ -705,6 +715,7 @@ class PdfWindow(QWidget):
 
     def start(self) -> None:
         """読み込みを始める（fastモードでは書き出しまで続ける）。"""
+        fit_to_screen(self, 1280, 820)  # 画面が狭くても下の「書き出す」ボタンが外に出ないように
         self.show()
         if self.fast:
             messages.warn(self, "fastモード", FAST_NOTICE)

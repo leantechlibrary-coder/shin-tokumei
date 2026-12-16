@@ -433,10 +433,23 @@ RE_CO_POST = re.compile(_CO_NAME + r"\s?" + _LEGAL)
 _CO_STOP = ("当該", "同", "本件", "上記", "前記", "各", "当", "被告", "原告", "申立人", "相手方", "債務者", "債権者")
 
 _KANJI_NAME = r"[一-鿿々〆ヶ]"
-_AFTER_NAME = r"(?=[はがのをにへともや、。,.)」』\]】]|さん|様|氏|君|及び|並びに|ら|外|ほか|等|代理人|$)"
+_HIRA = r"[ぁ-ゖ]"
+_KATA = r"[ァ-ヶー]"
+# 名前の形：漢字だけ・カタカナだけ・漢字の氏＋かなの名（田中ゆき・田中ユキ）
+_NAME_SHAPE = (_KANJI_NAME + r"{2,6}|" + _KATA + r"{2,12}|"
+               + _KANJI_NAME + r"{1,4}" + _HIRA + r"{2,4}|" + _KANJI_NAME + r"{1,4}" + _KATA + r"{2,6}")
+# 名前の後ろ。行の終わり（\n）も区切りにする（詰めた文字列に行の区切りだけ残して探す）
+_AFTER_NAME = (r"(?=[はがのをにへともや、。,.()（）「」『』\[\]【】\n]|さん|様|氏|君|及び|並びに|ら|外|ほか|等"
+               r"|代理人|$)")
 RE_NAME_CONTEXT = re.compile(
-    "(?:" + "|".join(map(re.escape, _CONTEXT_SORTED)) + r")[:：]?(" + _KANJI_NAME + r"{2,6}|[ァ-ヶー]{2,12})" + _AFTER_NAME)
-RE_NAME_HONOR = re.compile(r"(?<![一-鿿々])(" + _KANJI_NAME + r"{2,6}|[ァ-ヶー]{2,12})(?:さん|様|氏|君|ちゃん)")
+    "(?:" + "|".join(map(re.escape, _CONTEXT_SORTED)) + r")[:：]?\n?(" + _NAME_SHAPE + ")" + _AFTER_NAME)
+RE_NAME_HONOR = re.compile(r"(?<![一-鿿々])(" + _NAME_SHAPE + r")(?:さん|様|氏|君|ちゃん)")
+RE_KANJI_THEN_KANA = re.compile(_KANJI_NAME + r"+(?=[ぁ-ゖァ-ヶー]+$)")
+# かなの名に見えても名前でないもの（「原告　本人　として」のような並び）
+_KANA_STOP = {"として", "について", "など", "から", "まで", "より", "ため", "こと", "もの", "ところ", "とき",
+              "ほか", "および", "ならびに", "または", "もしくは", "かつ", "ください", "です", "ます", "なし",
+              "あり", "とおり", "まま", "のみ", "だけ", "ごと", "たち", "ども", "さま", "どの"}
+_KANA_NAME_POS = {"名詞", "形状詞"}  # かなの名として認める品詞（動詞・助動詞・助詞などは名でない）
 _NAME_STOP = {
     "会社", "本人", "自身", "代理人", "代理", "弁護士", "訴訟", "両名", "本件", "同人", "各位", "補助", "参加",
     "主張", "側", "代表", "代表者", "取締役", "社長", "全員", "皆", "お客", "患者", "担当", "担当者", "依頼者",
@@ -463,6 +476,36 @@ def _sudachi():
     if tok is None:
         raise DictionaryError()
     return tok
+
+
+def _compact_with_lines(nt: NormText) -> tuple[str, list[int]]:
+    """空白を詰めた文字列に、行の区切り（\n）だけを残したもの。戻り値の2つめは各文字の詰めた位置（\n は -1）。"""
+    out: list[str] = []
+    to_c: list[int] = []
+    prev = -1
+    for i, n in enumerate(nt.c2n):
+        if i and "\n" in nt.norm[prev + 1:n]:
+            out.append("\n")
+            to_c.append(-1)
+        out.append(nt.compact[i])
+        to_c.append(i)
+        prev = n
+    return "".join(out), to_c
+
+
+def _spaced_kana_name(nt: NormText, a: int, b: int, tok) -> bool:
+    """「四十物　ゆき」のように、元の文で漢字の氏とかなの名の間に空白があるか（辞書にない名前のため）。
+
+    かなの部分が動詞・助動詞など（「答弁　します」）なら名前とみない。
+    """
+    w = nt.compact[a:b]
+    m = RE_KANJI_THEN_KANA.match(w)
+    if not m or w[m.end():] in _KANA_STOP or w[:m.end()] in _NAME_STOP:
+        return False
+    if any(t.part_of_speech()[0] not in _KANA_NAME_POS and not t.is_oov() for t in tok.tokenize(w[m.end():])):
+        return False
+    k = a + m.end()
+    return any(c.isspace() for c in nt.norm[nt.c2n[k - 1] + 1:nt.c2n[k]])
 
 
 def _looks_like_name(word: str, tok) -> bool:
@@ -649,19 +692,24 @@ class Detector:
             if cr:
                 out.append(_Found(cr[0], cr[-1] + 1, kind, CANDIDATE, reason=reason))
 
-        # 人名（前後の語）。詰めた文字列で探す
-        for m in RE_NAME_CONTEXT.finditer(cs):
-            w = m.group(1)
-            if _looks_like_name(w, tok):
-                out.append(_Found(m.start(1), m.end(1), KIND_PERSON, CANDIDATE, reason="前後の語から"))
-        for m in RE_NAME_HONOR.finditer(cs):
-            w, a = m.group(1), m.start(1)
+        # 人名（前後の語）。空白を詰め、行の区切りだけ残した文字列で探す（行の終わりの名前も拾う）
+        lined, to_c = _compact_with_lines(nt)
+
+        def name_ok(a: int, b: int) -> bool:
+            return _looks_like_name(cs[a:b], tok) or _spaced_kana_name(nt, a, b, tok)
+
+        for m in RE_NAME_CONTEXT.finditer(lined):
+            a, b = to_c[m.start(1)], to_c[m.end(1) - 1] + 1
+            if name_ok(a, b):
+                out.append(_Found(a, b, KIND_PERSON, CANDIDATE, reason="前後の語から"))
+        for m in RE_NAME_HONOR.finditer(lined):
+            a, b = to_c[m.start(1)], to_c[m.end(1) - 1] + 1
             for cw in _CONTEXT_SORTED:
-                if w.startswith(cw) and len(w) - len(cw) >= 2:
-                    w, a = w[len(cw):], a + len(cw)
+                if cs[a:b].startswith(cw) and b - a - len(cw) >= 2:
+                    a += len(cw)
                     break
-            if len(w) >= 2 and _looks_like_name(w, tok):
-                out.append(_Found(a, a + len(w), KIND_PERSON, CANDIDATE, reason="敬称から"))
+            if b - a >= 2 and name_ok(a, b):
+                out.append(_Found(a, b, KIND_PERSON, CANDIDATE, reason="敬称から"))
         # 人名（辞書）
         out.extend(self._dictionary_names(cs, tok, symbols))
         # ファイル名などから推定した名前

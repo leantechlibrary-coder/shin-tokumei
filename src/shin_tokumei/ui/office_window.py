@@ -48,6 +48,7 @@ from ..core.office_anon import (
 from ..core.symbols import wrap
 from ..core.table import KINDS, KIND_FIXED, KIND_PERSON, ReplacementTable, TableError
 from . import messages
+from .screen import ElidedLabel, fit_to_screen
 
 NOTICE = ("書き出したファイルは目で確かめる前提です。見出しのない数字だけの口座番号や、"
           "表にも推定にも引っかからない名前は拾えません。見落としは、下の文の中で語を選んで追加してください。")
@@ -81,7 +82,6 @@ class OfficeWindow(QWidget):
         if self.output_dir_choice is not None and not self.output_dir_choice.is_dir():
             self.output_dir_choice = None
         self.setWindowTitle(f"Word・Excel・その他を匿名化　{table.case_name}")
-        self.resize(1240, 800)
         self._build()
 
     # --- 組み立て ---
@@ -170,7 +170,7 @@ class OfficeWindow(QWidget):
         root.addWidget(split, 1)
 
         bottom = QHBoxLayout()
-        self.out_label = QLabel("")
+        self.out_label = ElidedLabel("")
         bottom.addWidget(self.out_label, 1)
         self.out_button = QPushButton("保存先を変える…")
         self.out_button.clicked.connect(self.choose_output_dir)
@@ -188,6 +188,7 @@ class OfficeWindow(QWidget):
     # --- 読み込み ---
 
     def start(self) -> None:
+        fit_to_screen(self, 1240, 800)
         self.show()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:

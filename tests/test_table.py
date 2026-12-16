@@ -30,8 +30,10 @@ def test_unsplittable_name_gets_shimei(splitter):
     t = ReplacementTable("x")
     assert t.add_person("アンドレ", splitter).symbol == "氏名A"
     assert t.add_person("ジャイアント", splitter).symbol == "氏名B"
-    # 人名の連番とは別に数える
-    assert t.add_person("山田 太郎", splitter).symbol == "氏A名A"
+    # 氏・名・氏名で同じ文字を使わない（【氏名A】と【氏A名A】を並べない）
+    assert t.add_person("山田 太郎", splitter).symbol == "氏C名C"
+    assert t.add_person("山田 花子", splitter).symbol == "氏C名D"
+    assert t.add_person("ボブ", splitter).symbol == "氏名E"
 
 
 def test_existing_person_returns_same_entry(splitter):

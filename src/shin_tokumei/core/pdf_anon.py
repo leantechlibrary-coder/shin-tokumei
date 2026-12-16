@@ -56,6 +56,7 @@ class Mask:
 
 
 BoxKey = tuple[int, int, int, int]  # 自動の箱：(ページ, 始まり, 終わり, 何行目)
+OcrLine = tuple[str, list | None, list]  # 確かめ直しのOCRの1行：(文字, 1文字ずつの四角, 行の4点)。画素の座標
 
 
 class Cancelled(Exception):
@@ -87,6 +88,9 @@ class PdfJob:
     box_edits: dict[BoxKey, Rect] = field(default_factory=dict)  # 利用者が動かした・大きさを変えた自動の箱
     replaced: Path | None = None
     old_notes: list[str] = field(default_factory=list)
+    # 前の確かめ直しでOCRした結果：ページ → (そのとき隠していた四角, OCRの行)。
+    # 書き出し直しで、前に隠した場所が全部まだ隠れているページは、画像のOCRをやり直さずにこれを使う
+    ocr_checked: dict[int, tuple[list[Rect], list[OcrLine]]] = field(default_factory=dict)
 
     def all_hits(self):
         for i in sorted(self.hits):
@@ -322,6 +326,29 @@ def moved_off_boxes(job: PdfJob, table: ReplacementTable, rejected: set[str]) ->
     return pages
 
 
+def _still_covered(old: list[Rect], new: list[Rect], step: float = 0.5) -> bool:
+    """前に隠した四角が、全部いまの四角（どれかの中）に入っているか。半ポイントごとの点で確かめる。"""
+    import numpy as np
+
+    for r in old:
+        x0, y0, x1, y1 = r
+        if x1 <= x0 or y1 <= y0:
+            continue
+        xs = np.arange(x0 + step / 2, x1, step)
+        ys = np.arange(y0 + step / 2, y1, step)
+        if not len(xs) or not len(ys):
+            xs, ys = np.array([(x0 + x1) / 2]), np.array([(y0 + y1) / 2])
+        gx, gy = np.meshgrid(xs, ys)
+        inside = np.zeros(gx.shape, dtype=bool)
+        for n in new:
+            inside |= (gx >= n[0]) & (gx <= n[2]) & (gy >= n[1]) & (gy <= n[3])
+            if inside.all():
+                break
+        if not inside.all():
+            return False
+    return True
+
+
 def _center_in(b: Rect, rects: list[Rect]) -> bool:
     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
     return any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in rects)
@@ -500,8 +527,11 @@ def default_output_dir(src: Path) -> Path:
 
 
 def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int = EXPORT_DPI,
-              progress: Callable[[int, int], None] | None = None):
-    """匿名化したPDFを作る（まだ保存しない）。戻り値：(PDFのバイト列, ページごとの画像)。"""
+              progress: Callable[[int, int], None] | None = None, covered: dict[int, list[Rect]] | None = None):
+    """匿名化したPDFを作る（まだ保存しない）。戻り値：(PDFのバイト列, ページごとの画像)。
+
+    covered を渡すと、ページごとに白い箱で隠した四角（ページの座標）を入れる。
+    """
     import pymupdf
     from PIL import Image
 
@@ -526,11 +556,16 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
                 return (max(0, int((r[0] - pad) * scale)), max(0, int((r[1] - pad) * scale)),
                         min(W - 1, int((r[2] + pad) * scale + 0.999)), min(H - 1, int((r[3] + pad) * scale + 0.999)))
 
+            drawn: list[Rect] = []
             for h in hits:
                 for b in hit_boxes(p, h, job.box_edits):
                     draw_box(img, px(b.rect, 0), wrap(h.symbol) if b.main else None)
+                    drawn.append(b.rect)
             for r, label in masks:
                 draw_box(img, px(r, 0), label)
+                drawn.append(r)
+            if covered is not None:
+                covered[p.index] = drawn
             images.append(img)
 
             page = out.new_page(width=p.width, height=p.height)
@@ -559,8 +594,16 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
 
 
 def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], ocr_engine,
-            dpi: int = EXPORT_DPI, progress: Callable[[int, int], None] | None = None) -> list[Leftover]:
-    """書き出す前の確かめ直し：付け直した文字の層と、画像（OCR）の両方を見る。"""
+            dpi: int = EXPORT_DPI, progress: Callable[[int, int], None] | None = None,
+            covered: dict[int, list[Rect]] | None = None,
+            checked: dict[int, tuple[list[Rect], list[OcrLine]]] | None = None) -> list[Leftover]:
+    """書き出す前の確かめ直し：付け直した文字の層と、画像（OCR）の両方を見る。
+
+    covered（いま隠した四角）と checked（前にOCRした結果）を渡すと、書き出し直しを速くする：
+    前に隠した場所が全部まだ隠れているページは、画像が前と同じか白い箱が増えただけなので、前のOCRの行を
+    いまの置換表で調べ直す（置換表に足した語も見る）。見つかった語が、いまの箱で全部隠れていれば残りとみない。
+    隠れていない語が1つでもあれば、そのページはOCRをやり直して確かめる。checked はOCRし直したページで新しくなる。
+    """
     import numpy as np
     import pymupdf
 
@@ -588,20 +631,38 @@ def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], oc
         doc.close()
     if ocr_engine is not None:
         s = 72.0 / dpi
+
+        def found_in(lines: list[OcrLine], i: int) -> list[tuple[Leftover, list[Rect]]]:
+            out = []
+            for text, char_boxes, poly in lines:
+                for word, a, b in find_leftovers_in_text(text, keys, rejected, symbols):
+                    boxes = char_boxes or []
+                    sel = [boxes[k] for k in range(a, min(b, len(boxes)))]
+                    exact = len(sel) == b - a
+                    if not sel:
+                        xs = [q[0] for q in poly]
+                        ys = [q[1] for q in poly]
+                        sel = [(min(xs), min(ys), max(xs), max(ys))]
+                    pts = [(q[0] * s, q[1] * s, q[2] * s, q[3] * s) for q in sel]
+                    r = (min(q[0] for q in pts), min(q[1] for q in pts), max(q[2] for q in pts), max(q[3] for q in pts))
+                    out.append((Leftover("画像", i, r, word), pts if exact else []))
+            return out
+
         for i, img in enumerate(images):
             if progress:
                 progress(i, len(images))
-            for line in ocr_engine.recognize(np.asarray(img.convert("RGB"))):
-                for word, a, b in find_leftovers_in_text(line.text, keys, rejected, symbols):
-                    boxes = line.char_boxes or []
-                    sel = [boxes[k] for k in range(a, min(b, len(boxes)))]
-                    if not sel:
-                        xs = [q[0] for q in line.poly]
-                        ys = [q[1] for q in line.poly]
-                        sel = [(min(xs), min(ys), max(xs), max(ys))]
-                    r = (min(q[0] for q in sel) * s, min(q[1] for q in sel) * s,
-                         max(q[2] for q in sel) * s, max(q[3] for q in sel) * s)
-                    left.append(Leftover("画像", i, r, word))
+            now = (covered or {}).get(i)
+            before = (checked or {}).get(i)
+            if now is not None and before is not None and _still_covered(before[0], now):
+                # 前と同じ画像に白い箱が増えただけ：前のOCRの行を、いまの置換表で調べ直す
+                found = found_in(before[1], i)
+                if all(chars and all(_center_in(c, now) for c in chars) for _, chars in found):
+                    continue
+            lines = [(ln.text, list(ln.char_boxes) if ln.char_boxes else None, [tuple(q) for q in ln.poly])
+                     for ln in ocr_engine.recognize(np.asarray(img.convert("RGB")))]
+            left.extend(lf for lf, _ in found_in(lines, i))
+            if checked is not None and now is not None:
+                checked[i] = (list(now), lines)
     return left
 
 
@@ -616,11 +677,13 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
         applog.stage("pdf_export_blocked")
         return ExportResult(None, pending)
     applog.stage("pdf_export_build")
+    covered: dict[int, list[Rect]] = {}
     data, images = build_pdf(job, table, set(rejected), dpi,
-                             (lambda i, n: progress("作っています", i, n)) if progress else None)
+                             (lambda i, n: progress("作っています", i, n)) if progress else None, covered)
     applog.stage("pdf_export_recheck")
     left = recheck(data, images, table, set(rejected), ocr_engine, dpi,
-                   (lambda i, n: progress("確かめ直しています", i, n)) if progress else None)
+                   (lambda i, n: progress("確かめ直しています", i, n)) if progress else None,
+                   covered, job.ocr_checked)
     name = output_name(job.path.stem, table, job.filename_names)
     warn = filename_leftovers(name, table, [n for n in job.filename_names if key_of(n) not in rejected])
     for w in warn:

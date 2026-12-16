@@ -313,6 +313,7 @@ def test_real_name_inside_source_brackets_is_hidden(tmp_path, splitter):
     assert pdf_anon.find_leftovers_in_text("【申立人 山田太郎】", keys, set(), syms)
     assert not pdf_anon.find_leftovers_in_text("【氏A名A】は", keys, set(), syms)
     line = OcrLine("【申立人山田太郎】", [(0, 0), (90, 0), (90, 10), (0, 10)], 0.99, None)
+    job.ocr_checked.clear()  # 前の確かめ直しの結果を使わず、OCRし直す
     res2 = export(job, t, tmp_path / "out", FakeOcr([line]), s.rejected)
     assert res2.output is None and any(lo.where == "画像" for lo in res2.leftovers)
 
@@ -476,3 +477,72 @@ def test_moved_box_is_used_and_uncovering_is_reported(tmp_path, splitter):
     r2 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())
     assert r2.output is not None
     assert "山田" not in pymupdf.open(str(r2.output))[0].get_text()
+
+
+# --- 書き出し直しの確かめ直し（前のOCRを使う） ---
+
+def _ocr_line_over(job, text, page=0):
+    """文字の層の位置に合わせたOCRの行（確かめ直しの画像の画素の座標）。"""
+    pg = job.doc.pages[page]
+    k = pg.text.index(text)
+    sc = pdf_anon.EXPORT_DPI / 72.0
+    boxes = [tuple(v * sc for v in c.bbox) for c in pg.chars[k:k + len(text)]]
+    poly = [(boxes[0][0], boxes[0][1]), (boxes[-1][2], boxes[0][1]), (boxes[-1][2], boxes[-1][3]), (boxes[0][0], boxes[-1][3])]
+    return OcrLine(text, poly, 0.99, boxes)
+
+
+def test_reexport_reuses_ocr_when_only_masks_were_added(tmp_path, splitter):
+    t = new_table(splitter, "山田 太郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告山田太郎は、東京に住む。", "被告は大阪に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    pg = job.doc.pages[0]
+
+    def over(word):
+        k = pg.text.index(word)
+        b = [c.bbox for c in pg.chars[k:k + len(word)]]
+        return (b[0][0], b[0][1], b[-1][2], b[-1][3])
+
+    job.masks.append(Mask(0, over("大阪")))
+    ocr = FakeOcr()
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None
+    assert ocr.calls == 1
+    job.masks.append(Mask(0, over("東京")))  # 手でマスクを足しただけ
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert res.output is not None and ocr.calls == 1  # 画像のOCRはやり直さない
+    assert "【マスク】に住む" in _out_text(res)
+    # 前に隠していた「大阪」のマスクを消すと、その場所が見えるので、OCRをやり直す
+    del job.masks[0]
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None
+    assert ocr.calls == 2
+
+
+def test_reexport_checks_old_ocr_with_new_words(tmp_path, splitter):
+    """あとで置換表に足した語も、前のOCRの行で調べる。いまの箱で隠れていればOCRし直さない。"""
+    t = new_table(splitter, "佐藤 一郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告四十物侑希は、東京に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    line = _ocr_line_over(job, "四十物侑希")
+    ocr = FakeOcr([line])
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None  # まだ置換表にない
+    s.accept("四十物侑希", "氏名")
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert res.output is not None and ocr.calls == 1  # 前の行の「四十物侑希」は、いまの箱で隠れている
+    assert "四十物" not in _out_text(res)
+
+
+def test_reexport_runs_ocr_again_when_new_word_is_not_covered(tmp_path, splitter):
+    """前のOCRの行に新しい語があり、いまの箱で隠れていなければ、OCRし直して確かめる（画像の中の名前など）。"""
+    t = new_table(splitter, "佐藤 一郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告は、東京に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    sc = pdf_anon.EXPORT_DPI / 72.0
+    line = OcrLine("四十物侑希", [(400 * sc, 600 * sc), (480 * sc, 600 * sc), (480 * sc, 615 * sc), (400 * sc, 615 * sc)],
+                   0.99, None)  # 文字の層にない場所（画像の中の名前のつもり）
+    ocr = FakeOcr([line])
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None
+    t.add_person("四十物侑希", splitter, parts=("四十物", "侑希"))
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert ocr.calls == 2 and res.output is None and any(lo.where == "画像" for lo in res.leftovers)
+
+
+def test_still_covered():
+    assert pdf_anon._still_covered([(10, 10, 20, 20)], [(5, 5, 15, 25), (15, 5, 25, 25)])
+    assert not pdf_anon._still_covered([(10, 10, 20, 20)], [(10, 10, 20, 15)])
+    assert pdf_anon._still_covered([], [])

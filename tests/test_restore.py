@@ -6,7 +6,7 @@ import pytest
 
 from shin_tokumei.core.fixed_phrases import FixedPhrase
 from shin_tokumei.core.restore import CHANGED, EXACT, MARK, PLAIN, UNKNOWN, restore
-from shin_tokumei.core.table import ReplacementTable
+from shin_tokumei.core.table import Entry, ReplacementTable
 
 
 class NoSplit:
@@ -105,7 +105,8 @@ def test_honorific_uses_surname_when_name_was_split(table):
 
 
 def test_honorific_with_two_candidates_is_only_marked(table):
-    table.add_person("佐藤", splitter=NoSplit())  # 氏名A と 氏A の両方がある
+    # 前の版で作った置換表などで、氏名A と 氏A の両方がある（今は人名の連番で同じ文字を使わない）
+    table.entries.append(Entry("氏名A", "佐藤", "氏名"))
     r = restore(table, "Aさんが述べた")
     assert r.text == "Aさんが述べた"
     assert marks(r) == ["A"]

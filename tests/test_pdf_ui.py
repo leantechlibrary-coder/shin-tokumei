@@ -265,7 +265,7 @@ def test_fast_mode_review_tagged_mask_and_reexport(qtbot, ctx, splitter, tmp_pat
     assert w.jobs[0].output == first and "置き換えました" in said["info"][-1]  # 同じファイルを書き直す
     assert len(list((tmp_path / "匿名化済み").iterdir())) == 1
     text = pymupdf.open(str(first))[0].get_text()
-    assert f"【{sym}】【氏名A】さん" in text and "被告" not in text and "山田" not in text
+    assert f"【{sym}】【{t.find('高橋花子').symbol}】さん" in text and "被告" not in text and "山田" not in text
 
 
 def test_auto_box_can_be_moved_and_reset(qtbot, ctx, splitter, tmp_path, said):
@@ -348,3 +348,17 @@ def test_mask_menu_puts_new_word_first(qtbot):
     checked = [acts[a] for a in menu.actions() if a.isChecked()]
     assert checked == [("tag", "氏A名A")]
     assert sorted(v for v in acts.values() if isinstance(v, str)) == ["new", "remove"]
+
+
+def test_window_fits_on_screen_and_long_output_path_does_not_widen_it(qtbot, ctx, splitter, tmp_path, said):
+    src = make_pdf(tmp_path / "訴状.pdf", [LINES])
+    w, t, path = _window(qtbot, ctx, splitter, [src], fast=True)
+    qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
+    area = w.screen().availableGeometry()
+    assert w.height() <= area.height() and w.width() <= area.width()  # 下の「書き出し直す」が画面の外に出ない
+    assert area.contains(w.export_button.mapToGlobal(w.export_button.rect().bottomRight()))
+    before = w.minimumSizeHint().width()
+    w.output_dir_choice = tmp_path / ("とても長いフォルダの名前" * 20)
+    w._refresh_output_label()
+    assert w.minimumSizeHint().width() == before
+    assert w.out_label.full_text().startswith("保存先：") and w.out_label.toolTip() == w.out_label.full_text()
