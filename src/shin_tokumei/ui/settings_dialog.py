@@ -157,6 +157,9 @@ class SettingsDialog(QDialog):
     def set_folder(self, folder: Path) -> bool:
         try:
             check_table_folder(folder)
+            for v in self.output_dirs.values():
+                if v:
+                    check_output_folder(Path(v), folder)
         except StorageError as e:
             messages.warn(self, "置換表の保存先", str(e))
             return False
@@ -264,21 +267,31 @@ class SettingsDialog(QDialog):
                 "前の保存先にある置換表と控えを、新しい保存先へ移しますか？\n移さないと、前の置換表は一覧に出なくなります"
                 "（ファイルは前の場所に残ります）。",
                 yes="移す", no="移さない")
+        old_outputs = {key: getattr(self.ctx.settings, key) for key in self.output_dirs}
         try:
+            for key, v in self.output_dirs.items():  # 置換表の保存先を確かめるときに、新しい書き出し先と比べる
+                setattr(self.ctx.settings, key, v)
             if folder and folder != old_folder:
                 self.ctx.set_table_folder(Path(folder))
-            for key, v in self.output_dirs.items():
-                setattr(self.ctx.settings, key, v)
             self.ctx.settings.clipboard_clear_seconds = self.clip_spin.value()
             self.ctx.save_settings()
             self.ctx.save_phrases(phrases)
         except (StorageError, OSError) as e:
+            for key, v in old_outputs.items():
+                setattr(self.ctx.settings, key, v)
             applog.error("save_settings", e)
             detail = str(e) if isinstance(e, StorageError) else "保存先に書き込めるか確かめてください。"
             messages.error(self, "設定", f"設定を保存できませんでした。{detail}")
             return
         if move:
-            moved, failed = move_tables(Path(old_folder), Path(folder))
+            try:
+                moved, failed = move_tables(Path(old_folder), Path(folder))
+            except StorageError as e:
+                applog.error("move_tables", e)
+                messages.warn(self, "置換表の保存先",
+                              f"{e}\n置換表と控えは前の保存先（{old_folder}）にそのまま残っています。")
+                super().accept()
+                return
             applog.stage("tables_moved")
             if failed:
                 messages.warn(self, "置換表の保存先",

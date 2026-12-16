@@ -272,8 +272,40 @@ def test_move_tables_failure_leaves_everything_in_old_place(tmp_path, protector,
     assert store.load(p1).case_name == "事件1"
 
 
+def test_file_named_backup_gives_clear_message(tmp_path, protector):
+    """置換表の保存先に「バックアップ」という名前のファイルがあると、分かる文で止める（置換表は前のまま）。"""
+    store = TableStore(tmp_path / "表", protector)
+    t, p = store.create("事件")
+    (tmp_path / "表" / BACKUP_DIR_NAME).write_bytes(b"not a folder")
+    t.case_name = "事件（直した）"
+    with pytest.raises(StorageError, match="という名前のファイル"):
+        store.save(t, p)
+    assert store.load(p).case_name == "事件"
+    other = tmp_path / "前"
+    s2 = TableStore(other, protector)
+    s2.create("事件2")
+    with pytest.raises(StorageError, match="という名前のファイル"):
+        move_tables(other, tmp_path / "表")
+    assert (other / "事件2.tokumei").exists()
+
+
 def test_output_folder_must_not_be_inside_table_folder(tmp_path):
     check_output_folder(tmp_path / "出す", tmp_path / "表")
     check_output_folder(tmp_path / "出す", None)
     with pytest.raises(StorageError):
         check_output_folder(tmp_path / "表" / "出す", tmp_path / "表")
+    with pytest.raises(StorageError, match="中に含む"):  # 逆に、書き出し先の中に置換表の保存先があるのもだめ
+        check_output_folder(tmp_path / "出す", tmp_path / "出す" / "表")
+
+
+def test_real_name_xlsx_cannot_go_into_output_folders(tmp_path, protector, splitter):
+    store = TableStore(tmp_path / "表", protector)
+    t = make_table(splitter)
+    with pytest.raises(StorageError, match="書き出し先"):
+        store.export_xlsx(t, tmp_path / "AIに渡す" / "x.xlsx", [str(tmp_path / "AIに渡す"), None])
+    with pytest.raises(StorageError, match="匿名化済み"):
+        store.export_xlsx(t, tmp_path / "匿名化済み" / "x.xlsx")
+    assert not (tmp_path / "AIに渡す").exists()
+    (tmp_path / "控え").mkdir()
+    store.export_xlsx(t, tmp_path / "控え" / "x.xlsx", [str(tmp_path / "AIに渡す")])
+    assert (tmp_path / "控え" / "x.xlsx").exists()

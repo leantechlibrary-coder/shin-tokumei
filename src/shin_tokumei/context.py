@@ -9,7 +9,7 @@ from .core.fixed_phrases import FixedPhrase
 from .core.namesplit import NameSplitter, default_splitter
 from .core.protect import Protector
 from .core.settings import Settings, SettingsStore
-from .core.storage import TableStore, check_table_folder
+from .core.storage import TableStore, check_output_folder, check_table_folder
 from .core.table import ReplacementTable
 
 
@@ -34,6 +34,9 @@ class AppContext:
 
     def set_table_folder(self, folder: Path) -> None:
         check_table_folder(Path(folder))
+        for out in (self.settings.pdf_output_dir, self.settings.office_output_dir):
+            if out:
+                check_output_folder(Path(out), Path(folder))
         Path(folder).mkdir(parents=True, exist_ok=True)
         self.settings.table_folder = str(folder)
         self.save_settings()

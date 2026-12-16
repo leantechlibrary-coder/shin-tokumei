@@ -61,9 +61,25 @@ def _within(p: Path, folder: Path) -> bool:
 
 
 def check_output_folder(folder: Path, table_folder: Path | None) -> None:
-    """匿名化したファイルの書き出し先を確かめる。置換表の保存先の中は選べない。"""
-    if table_folder and _within(folder, table_folder):
+    """匿名化したファイルの書き出し先を確かめる。置換表の保存先の中も、置換表の保存先を中に含む場所も選べない
+    （AIに渡すフォルダに実名の一覧が混ざらないように）。"""
+    if not table_folder:
+        return
+    if _within(folder, table_folder):
         raise StorageError("匿名化したファイルは、置換表の保存先の中には書き出せません。別の場所を選んでください。")
+    if _within(table_folder, folder):
+        raise StorageError("置換表の保存先を中に含むフォルダには、匿名化したファイルを書き出せません"
+                           "（AIに渡すフォルダに実名の一覧が混ざるため）。別の場所を選んでください。")
+
+
+def check_real_name_export(dest_folder: Path, output_folders) -> None:
+    """実名の入った置換表（xlsx）の書き出し先を確かめる。「匿名化済み」と、匿名化したファイルの書き出し先の中は選べない。"""
+    if is_inside_anonymized(dest_folder):
+        raise StorageError(f"置換表は「{ANON_FOLDER_NAME}」フォルダの中には書き出せません。")
+    for out in output_folders:
+        if out and _within(dest_folder, out):
+            raise StorageError("置換表は、匿名化したファイルの書き出し先の中には書き出せません"
+                               "（AIに渡すファイルと混ざるため）。別の場所を選んでください。")
 
 
 def _backup_pattern(stem: str) -> re.Pattern:
@@ -92,6 +108,15 @@ def _free_stem(new: Path, stem: str) -> str:
         n += 1
 
 
+def check_backup_folder(folder: Path) -> None:
+    """保存先の「バックアップ」が、フォルダでないもの（同じ名前のファイル）になっていないか確かめる。"""
+    b = Path(folder) / BACKUP_DIR_NAME
+    if b.exists() and not b.is_dir():
+        raise StorageError(
+            f"置換表の保存先（{folder}）に「{BACKUP_DIR_NAME}」という名前のファイルがあるため、控えを置けません。"
+            f"そのファイルの名前を変えるか別の場所へ移してから、もう一度やってください。")
+
+
 def _same_bytes(a: Path, b: Path) -> bool:
     return a.stat().st_size == b.stat().st_size and a.read_bytes() == b.read_bytes()
 
@@ -108,6 +133,7 @@ def move_tables(old: Path, new: Path) -> tuple[int, int]:
     check_table_folder(new)
     if not old.is_dir() or old.resolve() == new.resolve():
         return 0, 0
+    check_backup_folder(new)
     groups: dict[str, list[tuple[Path, bool]]] = {}  # 置換表の名前 → [(ファイル, 控えか)]
     for p in sorted(old.glob(f"*{EXT}")):
         if p.is_file() and not p.name.startswith("."):
@@ -290,11 +316,15 @@ class TableStore:
         return n
 
     def _backup(self, path: Path) -> None:
+        check_backup_folder(path.parent)
         self.move_old_backups(path.parent)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         dest = path.parent / BACKUP_DIR_NAME / f"{path.stem}.{ts}{EXT}{BACKUP_SUFFIX}"
-        dest.parent.mkdir(exist_ok=True)
-        shutil.copy2(path, dest)  # 暗号化したまま写す
+        try:
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copy2(path, dest)  # 暗号化したまま写す
+        except OSError as e:
+            raise StorageError("置換表の控えを作れなかったので、保存をやめました。保存先に書き込めるか確かめてください。") from e
         old = self.backups_of(path)
         for p in old[:-KEEP_BACKUPS]:
             try:
@@ -304,13 +334,15 @@ class TableStore:
 
     # ---- xlsx（PCの買い替え用） ----------------------------------------
 
-    def export_xlsx(self, table: ReplacementTable, dest: Path) -> None:
-        """暗号を外して xlsx に書き出す。画面側で「この表は外に出さないでください」を出してから呼ぶ。"""
+    def export_xlsx(self, table: ReplacementTable, dest: Path, output_folders=()) -> None:
+        """暗号を外して xlsx に書き出す。画面側で「この表は外に出さないでください」を出してから呼ぶ。
+
+        output_folders：匿名化したファイルの書き出し先（この中には書き出さない）。
+        """
         from openpyxl import Workbook
 
         dest = Path(dest)
-        if is_inside_anonymized(dest.parent):
-            raise StorageError(f"置換表は「{ANON_FOLDER_NAME}」フォルダの中には書き出せません。")
+        check_real_name_export(dest.parent, output_folders)
         wb = Workbook()
         ws = wb.active
         ws.title = "置換表"

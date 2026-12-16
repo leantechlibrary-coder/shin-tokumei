@@ -212,7 +212,8 @@ class TableEditorDialog(QDialog):
         if dest.suffix.lower() != ".xlsx":
             dest = dest.with_suffix(".xlsx")
         try:
-            self.ctx.table_store().export_xlsx(self.table, dest)
+            st = self.ctx.settings
+            self.ctx.table_store().export_xlsx(self.table, dest, [st.pdf_output_dir, st.office_output_dir])
         except StorageError as e:
             messages.error(self, "xlsxに書き出す", str(e))
             return False
