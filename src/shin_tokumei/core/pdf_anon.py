@@ -800,10 +800,15 @@ def describe_block(leftovers: list[Leftover]) -> str:
 
 
 def masks_for_leftovers(job: PdfJob, leftovers: list[Leftover]) -> int:
-    """残っていた場所を手のマスクとして足す。足した数を返す。"""
+    """残っていた場所を手のマスクとして足す。足した数を返す。
+
+    箱を足したページは、次の確かめ直しで前のOCRを使い回さずに読み直す（残っていた文字の場所はOCRの見立てなので、
+    箱からはみ出して見えているかもしれないため）。
+    """
     n = 0
     for lo in leftovers:
         if lo.page is not None and lo.rect is not None:
             job.masks.append(Mask(lo.page, lo.rect))
+            job.ocr_checked.pop(lo.page, None)
             n += 1
     return n

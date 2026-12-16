@@ -542,6 +542,23 @@ def test_reexport_runs_ocr_again_when_new_word_is_not_covered(tmp_path, splitter
     assert ocr.calls == 2 and res.output is None and any(lo.where == "画像" for lo in res.leftovers)
 
 
+def test_page_with_boxes_added_over_leftovers_is_read_again(tmp_path, splitter):
+    """書き出しが止まって残りの場所に箱を足したページは、次の確かめ直しでOCRし直す（前のOCRを使い回さない）。"""
+    t = new_table(splitter, "佐藤 一郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告は、東京に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    sc = pdf_anon.EXPORT_DPI / 72.0
+    line = OcrLine("佐藤一郎", [(400 * sc, 600 * sc), (480 * sc, 600 * sc), (480 * sc, 615 * sc), (400 * sc, 615 * sc)],
+                   0.99, None)  # 文字の層にない場所（画像の中の名前のつもり）
+    ocr = FakeOcr([line])
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert res.output is None and ocr.calls == 1
+    assert pdf_anon.masks_for_leftovers(job, res.leftovers) >= 1
+    assert 0 not in job.ocr_checked
+    ocr.lines = []  # 箱で隠れたので、読み直すと見つからない
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert ocr.calls == 2 and res.output is not None
+
+
 def test_still_covered():
     assert pdf_anon._still_covered([(10, 10, 20, 20)], [(5, 5, 15, 25), (15, 5, 25, 25)])
     assert not pdf_anon._still_covered([(10, 10, 20, 20)], [(10, 10, 20, 15)])

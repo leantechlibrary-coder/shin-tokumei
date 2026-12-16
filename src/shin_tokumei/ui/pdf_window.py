@@ -1249,7 +1249,16 @@ class PdfWindow(QWidget):
         if job is None or job.doc is None or self._busy:
             return
         if self.fast_reexport(job):
-            # fastモードで一度書き出したPDF：目と手で直したので、確かめ直しをせずにそのままPDFにする
+            # fastモードで一度書き出したPDF：目と手で直したので、確かめ直しをせずにそのままPDFにする。
+            # ただ、動かした箱から見つけた文字が外れていると、そのまま画像に残るので先に知らせる
+            off = moved_off_boxes(job, self.table, self.session.rejected)
+            if off and not messages.confirm(
+                self, "書き出す前に",
+                f"動かした箱から、見つけた文字が外れているところがあります（{_pages(off)}）。"
+                "書き出し直しでは確かめ直しをしないので、外れた文字はそのまま見えます。"
+                "このまま書き出しますか？",
+                yes="書き出す", no="戻って直す"):
+                return
             self._export(job, then=self._after_review_export, check=False)
             return
         n_f = job.count(FUZZY)

@@ -383,6 +383,28 @@ def test_auto_box_can_be_moved_and_reset(qtbot, ctx, splitter, tmp_path, said):
     qtbot.waitUntil(lambda: _idle(w), timeout=20000)
 
 
+def test_fast_reexport_warns_when_box_moved_off_text(qtbot, ctx, splitter, tmp_path, said, monkeypatch):
+    """fastの書き出し直し（確かめ直しなし）でも、動かした箱から文字が外れていたら先に聞く。やめたら前のファイルのまま。"""
+    import hashlib
+
+    from shin_tokumei.ui.pdf_window import BoxItem
+
+    src = make_pdf(tmp_path / "訴状.pdf", [LINES])
+    w, t, path = _window(qtbot, ctx, splitter, [src], fast=True)
+    qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
+    first = w.jobs[0].output
+    before = hashlib.sha256(first.read_bytes()).hexdigest()
+    box = next(i for i in w.view.scene().items() if isinstance(i, BoxItem) and i.ref[0] == "hit")
+    r = box.rect()
+    w._on_box_changed(box.ref, QRectF(r.left(), r.top(), 1, 1))  # 文字から外す
+
+    monkeypatch.setattr(messages, "confirm", lambda p, t, x, yes="はい", no="やめる": said["confirm"].append(x) or False)
+    w.export_current()
+    assert "外れている" in said["confirm"][-1] and "確かめ直しをしない" in said["confirm"][-1]
+    qtbot.waitUntil(lambda: _idle(w), timeout=20000)
+    assert hashlib.sha256(first.read_bytes()).hexdigest() == before  # 書き出していない
+
+
 def test_box_item_drag_resizes(qtbot):
     from shin_tokumei.ui.pdf_window import BoxItem, PageView
 
