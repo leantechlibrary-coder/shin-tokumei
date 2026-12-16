@@ -619,17 +619,17 @@ def test_reject_removes_name_parts_added_in_this_session(tmp_path, splitter):
 
 
 def test_reject_keeps_existing_part_rows(splitter):
-    """前から置換表にある「山田」（氏A）を含む語を、この作業で人名として入れて外しても、「山田」は残す。"""
+    """前から置換表にある「山田」（氏A）を含む語（山田　さくら）を、この作業で人名として入れて外しても、「山田」は残す。"""
     t = ReplacementTable("事件", [])
     t.add_entry("山田", "氏", splitter)
     s = AnonSession(t, splitter, fast=True)
-    s._add("山田　あて", "氏名")
-    main = s.find("山田あて")
+    s._add("山田　さくら", "氏名")
+    main = s.find("山田さくら")
     assert main is not None and main.symbol.startswith("氏A名")
-    assert [e.real for e in s.existing_rows("山田あて")] == ["山田"]
-    removed = s.reject("山田あて")
+    assert [e.real for e in s.existing_rows("山田さくら")] == ["山田"]
+    removed = s.reject("山田さくら")
     assert main.symbol in removed
-    assert s.find("山田あて") is None and t.find("あて") is None
+    assert s.find("山田さくら") is None and t.find("さくら") is None
     assert t.find("山田") is not None and t.find("山田").symbol == "氏A"
 
 
@@ -641,5 +641,24 @@ def test_name_split_across_lines_is_hidden_whole(splitter):
     hits = Detector(t).detect("被告鬼頭\n颯真は、東京に住む。")
     assert [(key_of(h.text), h.status) for h in hits] == [("鬼頭颯真", CANDIDATE)]
     # 行の前がすでに「漢字＋かな」の名前の形なら、次の行の頭はつなげない
-    hits = Detector(t).detect("原告　山田　あて\nこの書面は架空です。")
-    assert [key_of(h.text) for h in hits] == ["山田あて"]
+    hits = Detector(t).detect("原告　山田　さくら\nこの書面は架空です。")
+    assert [key_of(h.text) for h in hits] == ["山田さくら"]
+
+
+def test_fast_name_followed_by_ate_hides_surname_and_keeps_common_words(tmp_path):
+    """fastで「山田太郎　あて」を氏名として入れても、名を「あて」にしない。ほかの「山田」は隠れ、「あて」「より」は残る。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["原告　山田太郎　あて", "被告あての書面は、本日より送る。",
+                                                "山田は来た。この書面は架空の事件のテスト用です。"], t)
+    s.fast = True
+    s.analyze(job)
+    assert t.find("あて") is None and t.find("より") is None
+    assert all(e.real != "あて" for e in t.entries)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "山田" not in text and "太郎" not in text
+    assert "被告あての書面" in text and "本日より" in text

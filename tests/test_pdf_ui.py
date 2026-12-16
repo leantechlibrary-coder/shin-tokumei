@@ -324,27 +324,27 @@ def test_fast_mode_auto_box_can_be_removed(qtbot, ctx, splitter, tmp_path, said,
 
 
 def test_fast_drop_keeps_rows_that_were_already_in_table(qtbot, ctx, splitter, tmp_path, said):
-    """前から置換表にある「山田」（氏A）を含む語（山田　あて）を外しても、聞かずに「山田」を消さない。"""
+    """前から置換表にある「山田」（氏A）を含む語（山田　さくら）を外しても、聞かずに「山田」を消さない。"""
     store = ctx.table_store()
     t, path = store.create("山田事件")
     t.add_entry("山田", "氏", splitter)
     store.save(t, path)
-    lines = ["原告　山田　あて", "この書面は架空の事件のテスト用です。山田の話。"]
+    lines = ["原告　山田　さくら", "この書面は架空の事件のテスト用です。山田の話。"]
     src = make_pdf(tmp_path / "訴状.pdf", [lines])
     w = PdfWindow(ctx, t, path, [src], fast=True, ocr_factory=make_tiny_ocr)
     qtbot.addWidget(w)
     w.start()
     qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
-    assert w.session.find("山田あて") is not None
+    assert w.session.find("山田さくら") is not None
 
     said["pick"] = [None]  # やめる：何も変えない
-    w.view.hit_drop.emit("山田あて")
+    w.view.hit_drop.emit("山田さくら")
     assert said["choose"] and "「山田」" in said["choose"][-1]
-    assert w.session.find("山田あて") is not None and w.session.find("山田") is not None
+    assert w.session.find("山田さくら") is not None and w.session.find("山田") is not None
 
     said["pick"] = [0]  # この画面で入れた行だけ外す
-    w.view.hit_drop.emit("山田あて")
-    assert w.session.find("山田あて") is None and w.session.find("あて") is None
+    w.view.hit_drop.emit("山田さくら")
+    assert w.session.find("山田さくら") is None and w.session.find("さくら") is None
     assert w.session.find("山田") is not None and w.session.find("山田").symbol == "氏A"
 
 

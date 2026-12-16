@@ -162,3 +162,22 @@ def test_spaced_kana_rule_does_not_pick_verbs_or_common_words():
     for text in ("被告　答弁　します\n", "原告　本人　として\n", "原告　答弁　なし\n", "原告　代理人　弁護士\n",
                  "原告らは、", "子どもさん", "お母さん", "申立人　について\n"):
         assert [h.text for h in det.detect(text) if h.status == CANDIDATE] == [], text
+
+
+def test_kana_after_name_that_is_not_a_given_name_is_left_out():
+    """「漢字の氏（名）＋かな」の形は、かなの部分を確かめる。「あて」「より」「まで」などは名前に入れない。"""
+    t = ReplacementTable("事件", [])
+
+    def found(text):
+        return [key_of(h.text) for h in Detector(t).detect(text) if h.status == CANDIDATE]
+
+    assert found("原告　山田太郎　あて") == ["山田太郎"]
+    assert found("原告　山田　より") == ["山田"]
+    assert found("被告　田中　まで") == ["田中"]
+    assert found("原告　山田　として") == ["山田"]
+    assert found("原告　山田太郎宛") == ["山田太郎"]
+    assert found("被告あての書面です。本日より始めます。") == []
+    # かなの名は今まで通り拾う。後ろの助詞は外す
+    assert found("原告　田中　ゆき") == ["田中ゆき"]
+    assert found("被告　田中　さくらは、") == ["田中さくら"]
+    assert found("被告　田中　ユキは") == ["田中ユキ"]
