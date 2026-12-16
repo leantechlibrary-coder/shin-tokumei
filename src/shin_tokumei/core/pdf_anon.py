@@ -91,6 +91,15 @@ class PdfJob:
     # 前の確かめ直しでOCRした結果：ページ → (そのとき隠していた四角, OCRの行)。
     # 書き出し直しで、前に隠した場所が全部まだ隠れているページは、画像のOCRをやり直さずにこれを使う
     ocr_checked: dict[int, tuple[list[Rect], list[OcrLine]]] = field(default_factory=dict)
+    # fastモードで「このマスクを外す（ここだけ）」にした自動の箱：(ページ, 始まり, 終わり)。置換表は変えない。
+    # 置換表が変わって見つけ方が変わったら、また隠す（安全なほう）
+    removed_hits: set[tuple[int, int, int]] = field(default_factory=set)
+
+    def kept(self, page: int, hits: list[Hit]) -> list[Hit]:
+        """「ここだけ外す」にしたものを除いた、見つけた語。"""
+        if not self.removed_hits:
+            return hits
+        return [h for h in hits if (page, h.start, h.end) not in self.removed_hits]
 
     def all_hits(self):
         for i in sorted(self.hits):
@@ -120,6 +129,8 @@ class AnonSession:
         self.rejected: set[str] = set()
         self.changed = False  # 置換表を変えたか（保存が要るか）
         self.auto_added: dict[str, tuple[str, str]] = {}  # 番号として自動で入れた語：比べる形 → (語, 種類)
+        # この作業で置換表に入れた語：比べる形 → いっしょに足した行 (記号, 実名, 種類)。人名なら「氏だけ」「名だけ」の行も入る
+        self.added: dict[str, list[tuple[str, str, str]]] = {}
 
     def detector(self, job: PdfJob | None = None) -> Detector:
         extra = [n for n in (job.filename_names if job else []) if key_of(n) not in self.rejected]
@@ -169,6 +180,13 @@ class AnonSession:
         real = clean_real(text)
         if not real or self.find(real) is not None:
             return False
+        before = len(self.table.entries)
+        if not self._add_entry(text, real, kind):
+            return False
+        self.added[key_of(real)] = [(e.symbol, e.real, e.kind) for e in self.table.entries[before:]]
+        return True
+
+    def _add_entry(self, text: str, real: str, kind: str) -> bool:
         if kind in (KIND_PERSON,):
             parts = text.split()
             if len(parts) == 2:
@@ -224,16 +242,47 @@ class AnonSession:
         self.rejected.discard(key_of(text))
         self._add(text, kind)
 
-    def reject(self, text: str) -> None:
-        """候補や番号を×にする（この作業のあいだは出さない）。番号で置換表に入れていたら取り除く。"""
+    def added_here(self, text: str) -> bool:
+        """この作業で置換表に入れた語か（前から置換表にある語ではないか）。"""
+        return key_of(text) in self.added
+
+    def reject(self, text: str) -> list[str]:
+        """候補や番号を×にする（この作業のあいだは出さない）。置換表に入っていたら取り除く。
+
+        人名なら、その人の「氏だけ」「名だけ」の行も、ほかの人名がその字を使っていなければ取り除く
+        （残すと「山田」「太郎」だけが隠れ続けるため）。いつもの語句は置換表から消さない（この作業のあいだ
+        隠さないだけ）。戻り値：取り除いた行の記号。
+        """
         k = key_of(text)
+        plan = self.reject_plan(text)
         self.rejected.add(k)
         self.auto_added.pop(k, None)
-        for i, e in enumerate(list(self.table.entries)):
-            if key_of(e.real) == k and e.kind not in (KIND_FIXED,):
-                self.table.remove_entry(i)
+        self.added.pop(k, None)
+        for e in plan:
+            if e in self.table.entries:
+                self.table.remove_entry(self.table.entries.index(e))
                 self.changed = True
-                break
+        return [e.symbol for e in plan]
+
+    def reject_plan(self, text: str) -> list:
+        """reject で置換表から取り除く行（取り除く前に画面で知らせるため）。"""
+        main = self.find(text)
+        if main is None or main.kind == KIND_FIXED:
+            return []
+        out = [main]
+        m = re.fullmatch(r"氏([A-Z]+)名([A-Z]+)", main.symbol)
+        if m is None:
+            return out
+        rest = [e for e in self.table.entries if e is not main]
+        for part, letter in (("氏", m.group(1)), ("名", m.group(2))):
+            used = any((pm := re.fullmatch(r"氏([A-Z]+)名([A-Z]+)", e.symbol))
+                       and pm.group(1 if part == "氏" else 2) == letter for e in rest)
+            if used:
+                continue
+            for e in rest:
+                if e.symbol == part + letter and clean_real(e.real) in clean_real(main.real):
+                    out.append(e)
+        return out
 
     def fuzzy_same(self, text: str, base: str) -> None:
         """1文字違いを読み違いとして、元の語と同じ記号にする。"""
@@ -319,7 +368,7 @@ def moved_off_boxes(job: PdfJob, table: ReplacementTable, rejected: set[str]) ->
     for p in job.doc.pages:
         if not any(k[0] == p.index for k in job.box_edits):
             continue
-        for h in det.detect(p.text):
+        for h in job.kept(p.index, det.detect(p.text)):
             if h.status == TABLE and any(b.uncovered for b in hit_boxes(p, h, job.box_edits)):
                 pages.append(p.index)
                 break
@@ -473,6 +522,7 @@ class ExportResult:
     filename_warnings: list[str] = field(default_factory=list)
     replaced: Path | None = None  # 前に書き出したファイルを、新しいものに置き換えたとき
     old_notes: list[str] = field(default_factory=list)  # 前に書き出したファイルを残したとき
+    unchecked: bool = False  # 確かめ直しをせずに書き出した（fastモードの書き出し直し）
 
 
 def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ()) -> str:
@@ -547,7 +597,7 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
         for p in job.doc.pages:
             if progress:
                 progress(p.index, n)
-            hits = [h for h in det.detect(p.text) if h.status == TABLE]
+            hits = job.kept(p.index, [h for h in det.detect(p.text) if h.status == TABLE])
             masks = [(m.rect, m.label) for m in job.masks if m.page == p.index]
             img = Image.fromarray(render(src[p.index], dpi))
             W, H = img.size
@@ -667,8 +717,14 @@ def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], oc
 
 
 def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, rejected: set[str] = frozenset(),
-           progress: Callable[[str, int, int], None] | None = None, dpi: int = EXPORT_DPI) -> ExportResult:
-    """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。"""
+           progress: Callable[[str, int, int], None] | None = None, dpi: int = EXPORT_DPI,
+           check: bool = True) -> ExportResult:
+    """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。
+
+    check=False は、fastモードで一度書き出したPDFを、目で確かめて直してから書き出し直すとき
+    （Opuさんの判断：最初の確かめ直しのあとは人の目と手で直しているので、そのままPDFにする）。
+    文字の層・画像（OCR）・ファイル名の確かめ直しをしない。隠す場所の焼き込みと文字の層の置き換えは同じ。
+    """
     if job.doc is None:
         raise PdfError(job.error or "PDFを読めていません。")
     out_dir = Path(out_dir)
@@ -680,14 +736,18 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
     covered: dict[int, list[Rect]] = {}
     data, images = build_pdf(job, table, set(rejected), dpi,
                              (lambda i, n: progress("作っています", i, n)) if progress else None, covered)
-    applog.stage("pdf_export_recheck")
-    left = recheck(data, images, table, set(rejected), ocr_engine, dpi,
-                   (lambda i, n: progress("確かめ直しています", i, n)) if progress else None,
-                   covered, job.ocr_checked)
     name = output_name(job.path.stem, table, job.filename_names)
-    warn = filename_leftovers(name, table, [n for n in job.filename_names if key_of(n) not in rejected])
-    for w in warn:
-        left.append(Leftover("ファイル名", None, None, w))
+    left: list[Leftover] = []
+    if check:
+        applog.stage("pdf_export_recheck")
+        left = recheck(data, images, table, set(rejected), ocr_engine, dpi,
+                       (lambda i, n: progress("確かめ直しています", i, n)) if progress else None,
+                       covered, job.ocr_checked)
+        warn = filename_leftovers(name, table, [n for n in job.filename_names if key_of(n) not in rejected])
+        for w in warn:
+            left.append(Leftover("ファイル名", None, None, w))
+    else:
+        applog.stage("pdf_export_unchecked")
     if left:
         applog.stage("pdf_export_blocked")
         return ExportResult(None, left)
@@ -695,7 +755,7 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
     job.output, job.output_sha = placed.path, placed.sha
     job.replaced, job.old_notes = placed.replaced, placed.old_notes
     applog.stage("pdf_export_done")
-    return ExportResult(placed.path, [], replaced=placed.replaced, old_notes=placed.old_notes)
+    return ExportResult(placed.path, [], replaced=placed.replaced, old_notes=placed.old_notes, unchecked=not check)
 
 
 def unresolved_fuzzy(job: PdfJob, table: ReplacementTable, rejected: set[str]) -> list[Leftover]:

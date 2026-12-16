@@ -546,3 +546,54 @@ def test_still_covered():
     assert pdf_anon._still_covered([(10, 10, 20, 20)], [(5, 5, 15, 25), (15, 5, 25, 25)])
     assert not pdf_anon._still_covered([(10, 10, 20, 20)], [(10, 10, 20, 15)])
     assert pdf_anon._still_covered([], [])
+
+
+# --- fastモードの書き出し直し・自動の箱を外す ---
+
+def test_unchecked_reexport_skips_ocr_and_rechecks(tmp_path, splitter):
+    """fastモードの書き出し直し（check=False）は、OCRも確かめ直しもせずにそのままPDFにする。"""
+    line = OcrLine("原告山田太郎は", [(10, 10), (300, 10), (300, 40), (10, 40)], 0.99,
+                   [(10 + 40 * k, 10, 50 + 40 * k, 40) for k in range(7)])
+    res, t, job = _export_all(tmp_path, splitter)
+    assert res.output is not None and not res.unchecked
+    ocr = FakeOcr([line])  # 確かめ直しをすれば止まるOCR
+    job.masks.append(Mask(0, (300, 600, 380, 620)))
+    res2 = export(job, t, tmp_path / "匿名化済み", ocr, set(), check=False)
+    assert res2.output == res.output and res2.unchecked and res2.leftovers == []
+    assert ocr.calls == 0
+    text = _out_text(res2)
+    assert "山田" not in text and "【氏A名A】" in text  # 隠す場所の焼き込みと文字の層の置き換えは同じ
+
+
+def test_removed_hit_is_not_hidden_here_only(tmp_path, splitter):
+    t = new_table(splitter, "山田 太郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf",
+                         ["原告山田太郎は、被告山田太郎に会った。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    hits = [h for h in job.hits[0] if h.status == TABLE and key_of(h.text) == "山田太郎"]
+    assert len(hits) == 2
+    job.removed_hits.add((0, hits[1].start, hits[1].end))
+    assert [h.start for h in job.kept(0, job.hits[0]) if key_of(h.text) == "山田太郎"] == [hits[0].start]
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected, check=False)
+    text = _out_text(res)
+    assert text.count("山田太郎") == 1 and text.count("【氏A名A】") == 1
+    assert s.find("山田太郎") is not None  # 置換表は変えない
+
+
+def test_reject_removes_name_parts_added_in_this_session(tmp_path, splitter):
+    """fastで人名として入れた語を「隠さない」にすると、いっしょに入れた氏だけ・名だけの行も外す。"""
+    t = new_table(splitter, "山田 太郎")
+    s = AnonSession(t, splitter, fast=True)
+    s._add("鈴木 一郎", "氏名")
+    s._add("鈴木 花子", "氏名")  # 「鈴木」（氏）は一郎と同じ字を使う
+    sym_ichiro = t.find("鈴木一郎").symbol
+    assert t.find("一郎") is not None and t.find("鈴木") is not None
+    removed = s.reject("鈴木一郎")
+    assert sym_ichiro in removed
+    assert t.find("鈴木一郎") is None and t.find("一郎") is None
+    assert t.find("鈴木") is not None  # 花子が使っている氏は残す
+    assert key_of("鈴木一郎") in s.rejected
+    # 前から置換表にある語も、ほかの人名が使っていない氏だけ・名だけの行もいっしょに外す（画面では聞いてから）
+    assert not s.added_here("山田太郎")
+    assert [e.symbol for e in s.reject_plan("山田太郎")] == ["氏A名A", "氏A", "名A"]
+    s.reject("山田太郎")
+    assert s.find("山田太郎") is None and t.find("山田") is None and t.find("太郎") is None

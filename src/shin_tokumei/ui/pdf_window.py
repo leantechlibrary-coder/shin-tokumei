@@ -57,6 +57,7 @@ from ..core.pdf_anon import (
     ExportResult,
     Mask,
     PdfJob,
+    clean_real,
     default_output_dir,
     describe_block,
     export,
@@ -65,6 +66,7 @@ from ..core.pdf_anon import (
     moved_off_boxes,
 )
 from ..core.pdf_text import PdfError, open_pdf
+from ..core.storage import StorageError, check_output_folder
 from ..core.symbols import wrap
 from ..core.table import KINDS, KIND_FIXED, ReplacementTable
 from . import messages
@@ -274,6 +276,8 @@ class PageView(QGraphicsView):
     mask_register = pyqtSignal(int)  # マスクの番号：新しい語句を登録して、その記号を付ける
     box_changed = pyqtSignal(object, QRectF)  # ("hit", 鍵) か ("mask", 番号), 新しい四角
     box_reset = pyqtSignal(object)  # 自動の箱を元の場所に戻す
+    hit_remove = pyqtSignal(object)  # 自動の箱を外す（ここだけ）：箱の鍵
+    hit_drop = pyqtSignal(str)  # 見つけた語を隠さない（全部外す）：語
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -285,6 +289,7 @@ class PageView(QGraphicsView):
         self._rubber: QGraphicsRectItem | None = None
         self.zoom = 1.0
         self.tag_choices: Callable[[], list[tuple[str, str]]] = lambda: []  # 右クリックで出す (記号, 見出し)
+        self.can_remove_hits = False  # 自動の箱を右クリックで外せるか（fastモード）
 
     def set_mask_mode(self, on: bool) -> None:
         self.mask_mode = on
@@ -352,10 +357,22 @@ class PageView(QGraphicsView):
             elif what is not None:
                 self.mask_relabel.emit(ref, what[1])
         else:
+            acts: dict = {}
+            word = box.data(3) or ""
+            if self.can_remove_hits:
+                shown = word if len(word) <= 20 else word[:20] + "…"
+                acts[menu.addAction("このマスクを外す（ここだけ）")] = "here"
+                acts[menu.addAction(f"「{shown}」を隠さない（全部外す）")] = "all"
+                menu.addSeparator()
             reset = menu.addAction("元の場所に戻す")
             reset.setEnabled(bool(box.data(1)))
-            if menu.exec(e.globalPos()) is reset:
+            act = menu.exec(e.globalPos())
+            if act is reset:
                 self.box_reset.emit(ref)
+            elif acts.get(act) == "here":
+                self.hit_remove.emit(ref)
+            elif acts.get(act) == "all":
+                self.hit_drop.emit(word)
 
 
 def fill_mask_menu(menu: QMenu, tags: list[tuple[str, str]], current: str | None) -> dict:
@@ -453,7 +470,7 @@ class PdfWindow(QWidget):
         self._busy = False
         self._exporting = False
         self._reviewing = not fast  # fastモードでは、全部書き出し終わってから開いて確かめられる
-        self.output_dir_choice: Path | None = Path(ctx.settings.last_output_dir) if ctx.settings.last_output_dir else None
+        self.output_dir_choice: Path | None = Path(ctx.settings.pdf_output_dir) if ctx.settings.pdf_output_dir else None
         if self.output_dir_choice is not None and not self.output_dir_choice.is_dir():
             self.output_dir_choice = None
 
@@ -547,6 +564,9 @@ class PdfWindow(QWidget):
         self.view.mask_register.connect(self._on_mask_register)
         self.view.box_changed.connect(self._on_box_changed)
         self.view.box_reset.connect(self._on_box_reset)
+        self.view.hit_remove.connect(self._on_hit_remove)
+        self.view.hit_drop.connect(self._on_hit_drop)
+        self.view.can_remove_hits = self.fast
         self.view.tag_choices = self.tag_choices
         cl.addWidget(self.view, 1)
         self.page_note = QLabel("")
@@ -687,17 +707,19 @@ class PdfWindow(QWidget):
         if not d:
             return
         p = Path(d)
-        if self.ctx.settings.table_folder and _is_within(p, Path(self.ctx.settings.table_folder)):
-            messages.warn(self, "保存先", "置換表の保存先とは別の場所を選んでください。")
+        try:
+            check_output_folder(p, Path(self.ctx.settings.table_folder) if self.ctx.settings.table_folder else None)
+        except StorageError as e:
+            messages.warn(self, "保存先", str(e))
             return
         self.output_dir_choice = p
-        self.ctx.settings.last_output_dir = str(p)
+        self.ctx.settings.pdf_output_dir = str(p)
         self.ctx.save_settings()
         self._refresh_output_label()
 
     def reset_output_dir(self) -> None:
         self.output_dir_choice = None
-        self.ctx.settings.last_output_dir = None
+        self.ctx.settings.pdf_output_dir = None
         self.ctx.save_settings()
         self._refresh_output_label()
 
@@ -947,7 +969,7 @@ class PdfWindow(QWidget):
         pm = scene.addPixmap(self._render(self.page_index, dpi))
         pm.setScale(72.0 / dpi)
         font = QFont()
-        for h in job.hits.get(self.page_index, []):
+        for h in job.kept(self.page_index, job.hits.get(self.page_index, [])):
             if h.status == TABLE:
                 for b in hit_boxes(page, h, job.box_edits):
                     rect = QRectF(b.rect[0], b.rect[1], b.rect[2] - b.rect[0], b.rect[3] - b.rect[1])
@@ -955,6 +977,7 @@ class PdfWindow(QWidget):
                         else QPen(QColor(120, 120, 120), 0)
                     item = self._box(scene, rect, ("hit", b.key), pen)
                     item.setData(1, b.moved)
+                    item.setData(3, clean_real(h.text))
                     if b.uncovered:
                         item.setToolTip("動かした箱から、見つけた文字が外れています。右クリックで元の場所に戻せます。")
                     if b.main:
@@ -1177,6 +1200,33 @@ class PdfWindow(QWidget):
             job.box_edits[key] = rect
         self._edited()
 
+    def _on_hit_remove(self, key) -> None:
+        """fastモード：この自動の箱だけ外す。置換表は変えない。"""
+        job = self.current
+        if job is None or self._busy:
+            return
+        spot = tuple(key[:3])
+        job.removed_hits.add(spot)
+        for k in [k for k in job.box_edits if tuple(k[:3]) == spot]:
+            del job.box_edits[k]
+        self._edited()
+
+    def _on_hit_drop(self, word: str) -> None:
+        """fastモード：見つけた語を隠さない。置換表に入っていれば外し、この作業のあいだは見つけない。"""
+        if self.current is None or self._busy or not word:
+            return
+        plan = self.session.reject_plan(word)
+        if plan and not self.session.added_here(word):
+            rows = "、".join(f"「{e.real}」{wrap(e.symbol)}" for e in plan)
+            if not messages.confirm(
+                self, "隠さない",
+                f"「{word}」は前から置換表に入っている語です。置換表から次の行を外すと、このあと匿名化するファイルでも"
+                f"隠れなくなります。外しますか？\n{rows}",
+                yes="置換表から外す", no="やめる"):
+                return
+        self.session.reject(word)
+        self._after_change()
+
     def _on_box_reset(self, key) -> None:
         if self.current is not None and self.current.box_edits.pop(key, None) is not None:
             self._edited()
@@ -1186,6 +1236,10 @@ class PdfWindow(QWidget):
     def export_current(self) -> None:
         job = self.current
         if job is None or job.doc is None or self._busy:
+            return
+        if self.fast_reexport(job):
+            # fastモードで一度書き出したPDF：目と手で直したので、確かめ直しをせずにそのままPDFにする
+            self._export(job, then=self._after_review_export, check=False)
             return
         n_f = job.count(FUZZY)
         if n_f:
@@ -1206,7 +1260,11 @@ class PdfWindow(QWidget):
             return
         self._export(job, then=self._after_review_export)
 
-    def _export(self, job: PdfJob, then: Callable, retried: bool = False) -> None:
+    def fast_reexport(self, job: PdfJob) -> bool:
+        """fastモードで、一度書き出したPDFを書き出し直すところか（確かめ直しをしない）。"""
+        return self.fast and self._reviewing and self.status.get(id(job)) in (STATUS_DONE, STATUS_STALE)
+
+    def _export(self, job: PdfJob, then: Callable, retried: bool = False, check: bool = True) -> None:
         self._set_busy(True)
         self._exporting = True
         out_dir = self.output_dir_for(job)
@@ -1214,7 +1272,7 @@ class PdfWindow(QWidget):
         table = self.table
 
         def work(progress):
-            return export(job, table, out_dir, self._ocr_engine(), rejected, progress)
+            return export(job, table, out_dir, self._ocr_engine(), rejected, progress, check=check)
 
         def done(result: ExportResult):
             self._exporting = False
@@ -1291,6 +1349,8 @@ class PdfWindow(QWidget):
             text += f"\n前に書き出した {result.replaced.name} は、新しい内容に置き換えました。"
         for note in result.old_notes:
             text += "\n" + note
+        if result.unchecked:
+            text += "\n\n書き出し直しなので、確かめ直し（画像の読み直しなど）はしていません。"
         text += "\n\n目で確かめてから使ってください。"
         self._refresh_export_button()
         if nxt is not None:
@@ -1317,7 +1377,8 @@ class PdfWindow(QWidget):
             lines.append(f"{len(cancelled)}件は、やめたので書き出していません。")
         if done:
             lines.append("")
-            lines.append("開いて確かめ、手でマスクを足したり箱を直したりしたら、「このPDFを書き出し直す」を押してください。")
+            lines.append("開いて確かめ、手でマスクを足したり箱を直したりしたら、「このPDFを書き出し直す」を押してください。"
+                         "隠さなくてよい語は、箱を右クリックして外せます。書き出し直しは確かめ直しをせずにそのままPDFにします。")
         messages.info(self, "fastモード", "\n".join(lines))
         self._reviewing = True  # ここからは、fastモードでも開いて確かめ・書き出し直しができる
         self._set_busy(False)
@@ -1377,14 +1438,6 @@ def _icon(pix: QPixmap):
     from PyQt6.QtGui import QIcon
 
     return QIcon(pix)
-
-
-def _is_within(p: Path, folder: Path) -> bool:
-    try:
-        p.resolve().relative_to(folder.resolve())
-        return True
-    except ValueError:
-        return False
 
 
 def _framed(pix: QPixmap) -> QPixmap:

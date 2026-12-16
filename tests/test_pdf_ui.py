@@ -120,7 +120,8 @@ def test_output_dir_choice_is_remembered(qtbot, ctx, splitter, tmp_path, said, m
     (tmp_path / "出す").mkdir()
     monkeypatch.setattr(messages, "choose_dir", lambda *a: str(tmp_path / "出す"))
     w.choose_output_dir()
-    assert ctx.settings.last_output_dir == str(tmp_path / "出す")
+    assert ctx.settings.pdf_output_dir == str(tmp_path / "出す")
+    assert ctx.settings.office_output_dir is None  # Word・Excelの書き出し先とは別
     assert w.output_dir_for(w.current) == tmp_path / "出す"
     w.reset_output_dir()
     assert w.output_dir_for(w.current) == tmp_path / "匿名化済み"
@@ -263,9 +264,63 @@ def test_fast_mode_review_tagged_mask_and_reexport(qtbot, ctx, splitter, tmp_pat
     w.export_current()
     qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
     assert w.jobs[0].output == first and "置き換えました" in said["info"][-1]  # 同じファイルを書き直す
+    assert "確かめ直し" in said["info"][-1]  # fastモードの書き出し直しは、確かめ直しをせずにそのままPDFにする
     assert len(list((tmp_path / "匿名化済み").iterdir())) == 1
     text = pymupdf.open(str(first))[0].get_text()
     assert f"【{sym}】【{t.find('高橋花子').symbol}】さん" in text and "被告" not in text and "山田" not in text
+
+
+def test_fast_mode_auto_box_can_be_removed(qtbot, ctx, splitter, tmp_path, said, monkeypatch):
+    from shin_tokumei.core.detect import key_of
+    from shin_tokumei.ui.pdf_window import STATUS_STALE, BoxItem
+
+    lines = ["原告　山田太郎は、東京に住む。", "被告高橋花子さんは、山田太郎に会った。",
+             "この書面は架空の事件のテスト用です。"]
+    src = make_pdf(tmp_path / "訴状.pdf", [lines])
+    w, t, path = _window(qtbot, ctx, splitter, [src], fast=True)
+    qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
+    assert w.view.can_remove_hits
+    job = w.current
+
+    def boxes(word):
+        return [i for i in w.view.scene().items()
+                if isinstance(i, BoxItem) and i.ref[0] == "hit" and key_of(i.data(3) or "") == key_of(word)]
+
+    # 「ここだけ外す」：その箱だけ。置換表は変えない
+    yamada = boxes("山田太郎")
+    assert len(yamada) == 2
+    w.view.hit_remove.emit(yamada[0].ref[1])
+    assert len(boxes("山田太郎")) == 1 and w.session.find("山田太郎") is not None
+    assert w.status[id(job)] == STATUS_STALE
+
+    # 「隠さない（全部外す）」：この作業で入れた語（ここでは推定で入った高橋花子を、氏名でない語に見立てる）なら、
+    # 聞かずに置換表から外す。いっしょに入れた「氏だけ」「名だけ」の行も外す
+    assert w.session.find("高橋花子") is not None and w.session.added_here("高橋花子")
+    n = len(said["confirm"])
+    w.view.hit_drop.emit("高橋花子")
+    assert len(said["confirm"]) == n and w.session.find("高橋花子") is None and not boxes("高橋花子")
+
+    # 前から置換表にある語は、聞いてから外す
+    monkeypatch.setattr(messages, "confirm", lambda *a, **k: False)
+    w.view.hit_drop.emit("山田太郎")
+    assert w.session.find("山田太郎") is not None
+    monkeypatch.setattr(messages, "confirm", lambda *a, **k: True)
+    w.view.hit_drop.emit("山田太郎")
+    assert w.session.find("山田太郎") is None and not boxes("山田太郎")
+
+    w.export_current()
+    qtbot.waitUntil(lambda: w.status[id(job)] == STATUS_DONE and _idle(w), timeout=30000)
+    text = pymupdf.open(str(job.output))[0].get_text()
+    assert "高橋花子" in text and "山田太郎" in text
+    saved = ctx.table_store().load(path)
+    assert all(e.real not in ("高橋花子", "高橋", "花子") for e in saved.entries)
+
+
+def test_review_mode_auto_box_menu_has_no_remove(qtbot, ctx, splitter, tmp_path, said):
+    src = make_pdf(tmp_path / "a.pdf", [LINES])
+    w, t, path = _window(qtbot, ctx, splitter, [src])
+    qtbot.waitUntil(lambda: w.current is not None and _idle(w), timeout=20000)
+    assert not w.view.can_remove_hits
 
 
 def test_auto_box_can_be_moved_and_reset(qtbot, ctx, splitter, tmp_path, said):

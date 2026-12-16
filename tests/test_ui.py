@@ -191,6 +191,39 @@ def test_settings_dialog_phrases_and_warning(qtbot, ctx, said, tmp_path):
     assert ctx.settings.clipboard_clear_seconds == 30
 
 
+def test_settings_dialog_shows_and_changes_output_folders(qtbot, ctx, said, tmp_path):
+    from shin_tokumei.ui.settings_dialog import DEFAULT_OUTPUT
+
+    dlg = SettingsDialog(ctx)
+    qtbot.addWidget(dlg)
+    assert dlg.output_edits["pdf_output_dir"].text() == DEFAULT_OUTPUT
+    assert dlg.output_edits["office_output_dir"].text() == DEFAULT_OUTPUT
+    assert not dlg.set_output("pdf_output_dir", tmp_path / "表" / "出す")  # 置換表の保存先の中は選べない
+    assert said["warn"]
+    assert dlg.set_output("pdf_output_dir", tmp_path / "PDF")
+    assert dlg.output_edits["pdf_output_dir"].text() == str(tmp_path / "PDF")
+    dlg.accept()
+    assert ctx.settings.pdf_output_dir == str(tmp_path / "PDF") and ctx.settings.office_output_dir is None
+    dlg2 = SettingsDialog(ctx)
+    qtbot.addWidget(dlg2)
+    dlg2.set_output("pdf_output_dir", None)  # 元のファイルの隣に戻す
+    dlg2.accept()
+    assert ctx.settings.pdf_output_dir is None
+
+
+def test_settings_dialog_moves_tables_when_folder_changes(qtbot, ctx, said, tmp_path):
+    store = ctx.table_store()
+    _t, path = store.create("事件")
+    dlg = SettingsDialog(ctx)
+    qtbot.addWidget(dlg)
+    assert dlg.set_folder(tmp_path / "新しい表")
+    said["answers"].append(True)  # 「移す」
+    dlg.accept()
+    assert any("移しますか" in c for c in said["confirm"])
+    assert ctx.settings.table_folder == str(tmp_path / "新しい表")
+    assert not path.exists() and (tmp_path / "新しい表" / path.name).exists()
+
+
 def test_settings_dialog_blocks_duplicates(qtbot, ctx, said):
     dlg = SettingsDialog(ctx)
     qtbot.addWidget(dlg)

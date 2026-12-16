@@ -2,7 +2,8 @@
 
 - 1事件1ファイル。拡張子は .tokumei。中身はDPAPIで暗号化（Excelでは開けない）。
 - 保存先が「匿名化済み」フォルダの中なら止める。
-- 上書きの前に控えを取る（同じフォルダに日時付き、暗号化したまま。新しい方から5世代残す）。
+- 上書きの前に控えを取る（保存先の中の「バックアップ」フォルダに日時付き、暗号化したまま。新しい方から5世代残す）。
+  前の版で保存先に直接置いていた控えは、見つけたら「バックアップ」へ移す。
 - xlsxへの書き出しは、PCの買い替えのためだけ。式として動きそうな値は文字として書く。
 """
 
@@ -22,6 +23,7 @@ from .table import KINDS, Entry, ReplacementTable, TableError
 
 EXT = ".tokumei"
 BACKUP_SUFFIX = ".bak"
+BACKUP_DIR_NAME = "バックアップ"
 KEEP_BACKUPS = 5
 TABLE_FORMAT = "shin-tokumei-table"
 
@@ -49,6 +51,60 @@ def check_table_folder(folder: Path) -> None:
         )
 
 
+def _within(p: Path, folder: Path) -> bool:
+    try:
+        Path(p).resolve().relative_to(Path(folder).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def check_output_folder(folder: Path, table_folder: Path | None) -> None:
+    """匿名化したファイルの書き出し先を確かめる。置換表の保存先の中は選べない。"""
+    if table_folder and _within(folder, table_folder):
+        raise StorageError("匿名化したファイルは、置換表の保存先の中には書き出せません。別の場所を選んでください。")
+
+
+def _backup_pattern(stem: str) -> re.Pattern:
+    return re.compile(re.escape(stem) + r"\.\d{8}-\d{6}-\d{6}" + re.escape(EXT + BACKUP_SUFFIX) + "$")
+
+
+_ANY_BACKUP = re.compile(r".+\.\d{8}-\d{6}-\d{6}" + re.escape(EXT + BACKUP_SUFFIX) + "$")
+
+
+def move_tables(old: Path, new: Path) -> tuple[int, int]:
+    """置換表の保存先を変えたときに、前の保存先の置換表と控えを新しい保存先へ移す。
+
+    同じ名前があれば (2) を付ける（上書きしない）。戻り値：(移した数, 移せなかった数)。
+    """
+    old, new = Path(old), Path(new)
+    check_table_folder(new)
+    if not old.is_dir() or old.resolve() == new.resolve():
+        return 0, 0
+    moved = failed = 0
+    items: list[tuple[Path, Path]] = []
+    for p in sorted(old.glob(f"*{EXT}")):
+        if p.is_file() and not p.name.startswith("."):
+            items.append((p, new))
+    for folder in (old, old / BACKUP_DIR_NAME):
+        if folder.is_dir():
+            for p in sorted(folder.iterdir()):
+                if p.is_file() and _ANY_BACKUP.match(p.name):
+                    items.append((p, new / BACKUP_DIR_NAME))
+    for src, dest_dir in items:
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(unique_path(dest_dir / src.name)))
+            moved += 1
+        except OSError:
+            failed += 1
+    try:
+        (old / BACKUP_DIR_NAME).rmdir()  # 空になっていれば消す
+    except OSError:
+        pass
+    return moved, failed
+
+
 class TableStore:
     def __init__(self, folder: Path, protector: Protector):
         self.folder = Path(folder)
@@ -62,6 +118,10 @@ class TableStore:
 
     # ---- 一覧 ---------------------------------------------------------
 
+    @property
+    def backup_folder(self) -> Path:
+        return self.folder / BACKUP_DIR_NAME
+
     def table_paths(self) -> list[Path]:
         if not self.folder.is_dir():
             return []
@@ -70,6 +130,7 @@ class TableStore:
     def list_tables(self, recent: dict[str, str] | None = None) -> list[TableInfo]:
         """最近使った順（recent の日時か、置換表の更新日時の新しい方）に並べて返す。"""
         recent = recent or {}
+        self.move_old_backups()
         infos = []
         for p in self.table_paths():
             try:
@@ -124,14 +185,36 @@ class TableStore:
 
     def backups_of(self, path: Path) -> list[Path]:
         path = Path(path)
-        pat = re.compile(re.escape(path.stem) + r"\.\d{8}-\d{6}-\d{6}" + re.escape(EXT + BACKUP_SUFFIX) + "$")
-        if not path.parent.is_dir():
+        folder = path.parent / BACKUP_DIR_NAME
+        if not folder.is_dir():
             return []
-        return sorted(p for p in path.parent.iterdir() if pat.match(p.name) and p.is_file())
+        pat = _backup_pattern(path.stem)
+        return sorted(p for p in folder.iterdir() if pat.match(p.name) and p.is_file())
+
+    def move_old_backups(self, folder: Path | None = None) -> int:
+        """前の版で保存先に直接置いた控えを「バックアップ」へ移す。移した数を返す。移せないものはそのまま。"""
+        folder = Path(folder) if folder else self.folder
+        if not folder.is_dir():
+            return 0
+        n = 0
+        for p in list(folder.iterdir()):
+            if not (p.is_file() and _ANY_BACKUP.match(p.name)):
+                continue
+            dest = folder / BACKUP_DIR_NAME / p.name
+            try:
+                dest.parent.mkdir(exist_ok=True)
+                if not dest.exists():
+                    p.replace(dest)
+                    n += 1
+            except OSError:
+                pass
+        return n
 
     def _backup(self, path: Path) -> None:
+        self.move_old_backups(path.parent)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        dest = path.with_name(f"{path.stem}.{ts}{EXT}{BACKUP_SUFFIX}")
+        dest = path.parent / BACKUP_DIR_NAME / f"{path.stem}.{ts}{EXT}{BACKUP_SUFFIX}"
+        dest.parent.mkdir(exist_ok=True)
         shutil.copy2(path, dest)  # 暗号化したまま写す
         old = self.backups_of(path)
         for p in old[:-KEEP_BACKUPS]:

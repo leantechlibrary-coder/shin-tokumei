@@ -6,7 +6,15 @@ import pytest
 from openpyxl import load_workbook
 
 from conftest import FakeProtector
-from shin_tokumei.core.storage import EXT, KEEP_BACKUPS, StorageError, TableStore
+from shin_tokumei.core.storage import (
+    BACKUP_DIR_NAME,
+    EXT,
+    KEEP_BACKUPS,
+    StorageError,
+    TableStore,
+    check_output_folder,
+    move_tables,
+)
 from shin_tokumei.core.table import ReplacementTable
 
 
@@ -76,6 +84,8 @@ def test_backup_before_overwrite_and_keeps_generations(tmp_path, protector, spli
         store.save(table, path)
     backups = store.backups_of(path)
     assert len(backups) == KEEP_BACKUPS
+    assert all(b.parent == tmp_path / BACKUP_DIR_NAME for b in backups)  # 控えは「バックアップ」フォルダへ
+    assert not list(tmp_path.glob("*.bak"))
     for b in backups:
         assert "会社".encode() not in b.read_bytes()  # 控えも暗号化したまま
     # 控えは一覧に出ない
@@ -148,3 +158,41 @@ def test_export_to_locked_file_gives_clear_error(tmp_path, protector, splitter):
             store.export_xlsx(make_table(splitter), dest)
     finally:
         fh.close()
+
+
+def test_old_backups_beside_tables_move_into_backup_folder(tmp_path, protector):
+    store = TableStore(tmp_path, protector)
+    table, path = store.create("事件")
+    old = tmp_path / "事件.20261201-101010-000001.tokumei.bak"  # 前の版は保存先に直接置いていた
+    old.write_bytes(path.read_bytes())
+    other = tmp_path / "メモ.txt"
+    other.write_text("x", encoding="utf-8")
+    assert [i.path for i in store.list_tables()] == [path]
+    assert not old.exists() and (tmp_path / BACKUP_DIR_NAME / old.name).exists()
+    assert other.exists()  # 控え以外は触らない
+    store.save(table, path)
+    assert len(store.backups_of(path)) == 2
+
+
+def test_move_tables_to_new_folder(tmp_path, protector):
+    a, b = tmp_path / "前", tmp_path / "新"
+    store = TableStore(a, protector)
+    t1, p1 = store.create("事件1")
+    store.save(t1, p1)  # 控えができる
+    (a / "事件2.20261201-101010-000001.tokumei.bak").write_bytes(b"x")  # 前の版の置き方の控え
+    b.mkdir()
+    (b / "事件1.tokumei").write_bytes(b"y")  # 同じ名前があっても上書きしない
+    moved, failed = move_tables(a, b)
+    assert failed == 0 and moved == 3
+    assert not list(a.glob("*.tokumei")) and not (a / BACKUP_DIR_NAME).exists()
+    assert (b / "事件1.tokumei").read_bytes() == b"y" and (b / "事件1(2).tokumei").exists()
+    assert len(list((b / BACKUP_DIR_NAME).iterdir())) == 2
+    assert TableStore(b, protector).load(b / "事件1(2).tokumei").case_name == "事件1"
+    assert move_tables(b, b) == (0, 0)
+
+
+def test_output_folder_must_not_be_inside_table_folder(tmp_path):
+    check_output_folder(tmp_path / "出す", tmp_path / "表")
+    check_output_folder(tmp_path / "出す", None)
+    with pytest.raises(StorageError):
+        check_output_folder(tmp_path / "表" / "出す", tmp_path / "表")
