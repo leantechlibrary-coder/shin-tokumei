@@ -19,6 +19,8 @@ class AppContext:
     settings_store: SettingsStore
     settings: Settings = field(default=None)  # type: ignore[assignment]
     splitter: NameSplitter = field(default_factory=default_splitter)
+    # 置換表を書き換える画面（PDF・Word/Excel）で、いま開いているもの。開いている間は置換表の保存先を変えない
+    editors: list = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
         if self.settings is None:
@@ -35,6 +37,13 @@ class AppContext:
         Path(folder).mkdir(parents=True, exist_ok=True)
         self.settings.table_folder = str(folder)
         self.save_settings()
+
+    def editor_opened(self, win) -> None:
+        self.editors.append(win)
+
+    def editor_closed(self, win) -> None:
+        if win in self.editors:
+            self.editors.remove(win)
 
     def table_store(self) -> TableStore:
         if not self.settings.table_folder:

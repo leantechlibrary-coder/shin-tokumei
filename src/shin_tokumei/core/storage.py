@@ -72,37 +72,115 @@ def _backup_pattern(stem: str) -> re.Pattern:
 _ANY_BACKUP = re.compile(r".+\.\d{8}-\d{6}-\d{6}" + re.escape(EXT + BACKUP_SUFFIX) + "$")
 
 
+def _backup_stem(name: str) -> str:
+    """控えの名前（事件.20261201-101010-000001.tokumei.bak）から、置換表の名前（事件）を取り出す。"""
+    return re.sub(r"\.\d{8}-\d{6}-\d{6}" + re.escape(EXT + BACKUP_SUFFIX) + "$", "", name)
+
+
+def _free_stem(new: Path, stem: str) -> str:
+    """新しい保存先で、置換表にも控えにもまだ使われていない名前。使われていれば (2), (3) … を付ける。"""
+    n = 1
+    while True:
+        cand = stem if n == 1 else f"{stem}({n})"
+        pat = _backup_pattern(cand)
+        backups = new / BACKUP_DIR_NAME
+        taken = (new / f"{cand}{EXT}").exists() or (
+            backups.is_dir() and any(pat.match(p.name) for p in backups.iterdir()))
+        if not taken:
+            return cand
+        n += 1
+
+
+def _same_bytes(a: Path, b: Path) -> bool:
+    return a.stat().st_size == b.stat().st_size and a.read_bytes() == b.read_bytes()
+
+
 def move_tables(old: Path, new: Path) -> tuple[int, int]:
     """置換表の保存先を変えたときに、前の保存先の置換表と控えを新しい保存先へ移す。
 
-    同じ名前があれば (2) を付ける（上書きしない）。戻り値：(移した数, 移せなかった数)。
+    置換表とその控えはひとまとまりで移す。同じ名前の置換表か控えがあれば、置換表も控えも同じ (2) の名前にする
+    （上書きせず、ほかの置換表の控えと混ぜない）。移すときは、新しい保存先に一時的な名前で写して中身が同じか
+    確かめてから名前を付け、それから前のファイルを消す。途中で失敗したら写したものを消して、そのまとまりは
+    前の保存先にそのまま残す。戻り値：(移したファイルの数, 前の保存先に残したファイルの数)。
     """
     old, new = Path(old), Path(new)
     check_table_folder(new)
     if not old.is_dir() or old.resolve() == new.resolve():
         return 0, 0
-    moved = failed = 0
-    items: list[tuple[Path, Path]] = []
+    groups: dict[str, list[tuple[Path, bool]]] = {}  # 置換表の名前 → [(ファイル, 控えか)]
     for p in sorted(old.glob(f"*{EXT}")):
         if p.is_file() and not p.name.startswith("."):
-            items.append((p, new))
+            groups.setdefault(p.stem, []).append((p, False))
     for folder in (old, old / BACKUP_DIR_NAME):
         if folder.is_dir():
             for p in sorted(folder.iterdir()):
                 if p.is_file() and _ANY_BACKUP.match(p.name):
-                    items.append((p, new / BACKUP_DIR_NAME))
-    for src, dest_dir in items:
-        try:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(unique_path(dest_dir / src.name)))
-            moved += 1
-        except OSError:
-            failed += 1
+                    groups.setdefault(_backup_stem(p.name), []).append((p, True))
+    moved = failed = 0
+    for stem, files in groups.items():
+        ok = _move_group(new, stem, files)
+        if ok:
+            moved += len(files)
+        else:
+            failed += len(files)
     try:
         (old / BACKUP_DIR_NAME).rmdir()  # 空になっていれば消す
     except OSError:
         pass
     return moved, failed
+
+
+def _move_group(new: Path, stem: str, files: list[tuple[Path, bool]]) -> bool:
+    """1つの置換表とその控えを移す。全部移せたら True。移せなければ前の保存先にそのまま残して False。"""
+    placed: list[Path] = []
+    temps: list[Path] = []
+    try:
+        new.mkdir(parents=True, exist_ok=True)
+        target = _free_stem(new, stem)
+        plan: list[tuple[Path, Path]] = []
+        for src, is_backup in files:
+            if is_backup:
+                dest = new / BACKUP_DIR_NAME / (target + src.name[len(stem):])
+            else:
+                dest = new / f"{target}{EXT}"
+            if dest.exists():
+                return False
+            plan.append((src, dest))
+        # 1) 一時的な名前で写して、中身が同じか確かめる
+        staged: list[tuple[Path, Path, Path]] = []
+        for src, dest in plan:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(f".{dest.name}.moving")
+            temps.append(tmp)
+            shutil.copy2(src, tmp)
+            if not _same_bytes(src, tmp):
+                raise OSError("copy mismatch")
+            staged.append((src, tmp, dest))
+        # 2) 名前を付ける
+        for _src, tmp, dest in staged:
+            if dest.exists():
+                raise OSError("dest exists")
+            tmp.replace(dest)
+            temps.remove(tmp)
+            placed.append(dest)
+        # 3) 前のファイルを消す。置換表が消せなければ、2つに分かれないよう写したほうを消して残す
+        for src, is_backup in sorted(files, key=lambda f: f[1]):
+            if not is_backup:
+                src.unlink()
+        for src, is_backup in files:
+            if is_backup:
+                try:
+                    src.unlink()
+                except OSError:
+                    pass  # 控えが前の保存先にも残るだけ（暗号化したまま）
+        return True
+    except OSError:
+        for p in temps + placed:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        return False
 
 
 class TableStore:

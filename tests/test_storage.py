@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from openpyxl import load_workbook
@@ -189,6 +190,78 @@ def test_move_tables_to_new_folder(tmp_path, protector):
     assert len(list((b / BACKUP_DIR_NAME).iterdir())) == 2
     assert TableStore(b, protector).load(b / "事件1(2).tokumei").case_name == "事件1"
     assert move_tables(b, b) == (0, 0)
+
+
+def test_moved_table_and_its_backups_get_the_same_new_name(tmp_path, protector):
+    """(2) を付けて移した置換表は、控えも同じ (2) の名前にする。ほかの置換表の控えと混ぜず、5世代で消し合わない。"""
+    a, b = tmp_path / "前", tmp_path / "新"
+    old_store = TableStore(a, protector)
+    t1, p1 = old_store.create("事件1")
+    for _ in range(3):
+        old_store.save(t1, p1)
+    new_store = TableStore(b, protector)
+    t2, p2 = new_store.create("事件1")
+    for _ in range(5):
+        new_store.save(t2, p2)
+    theirs = set(new_store.backups_of(p2))
+    assert len(theirs) == 5
+    moved, failed = move_tables(a, b)
+    assert failed == 0 and moved == 4
+    p1b = b / "事件1(2).tokumei"
+    assert new_store.load(p1b).case_name == "事件1" and len(new_store.backups_of(p1b)) == 3
+    assert set(new_store.backups_of(p2)) == theirs
+    new_store.save(t1, p1b)  # 移したほうを保存して控えが増えても、もう一方の控えは消えない
+    assert set(new_store.backups_of(p2)) == theirs and len(new_store.backups_of(p1b)) == 4
+
+    # 置換表はなく控えだけ同じ名前があるときも、(2) にする
+    c, d = tmp_path / "前2", tmp_path / "新2"
+    s3 = TableStore(c, protector)
+    t3, p3 = s3.create("事件3")
+    s3.save(t3, p3)
+    (d / BACKUP_DIR_NAME).mkdir(parents=True)
+    (d / BACKUP_DIR_NAME / "事件3.20261201-101010-000001.tokumei.bak").write_bytes(b"z")
+    assert move_tables(c, d) == (2, 0)
+    assert (d / "事件3(2).tokumei").exists() and len(TableStore(d, protector).backups_of(d / "事件3(2).tokumei")) == 1
+
+
+def test_move_tables_failure_leaves_everything_in_old_place(tmp_path, protector, monkeypatch):
+    """途中で写せなかったり前のファイルを消せなかったりしたら、写したものを消して前の保存先にそのまま残す。"""
+    from shin_tokumei.core import storage
+
+    a, b = tmp_path / "前", tmp_path / "新"
+    store = TableStore(a, protector)
+    t1, p1 = store.create("事件1")
+    store.save(t1, p1)
+    before = sorted(x.relative_to(a) for x in a.rglob("*") if x.is_file())
+    real_copy = storage.shutil.copy2
+    calls = []
+
+    def flaky_copy(src, dst, *args, **kw):
+        calls.append(src)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        return real_copy(src, dst, *args, **kw)
+
+    monkeypatch.setattr(storage.shutil, "copy2", flaky_copy)
+    assert move_tables(a, b) == (0, 2)
+    assert sorted(x.relative_to(a) for x in a.rglob("*") if x.is_file()) == before
+    assert not [x for x in b.rglob("*") if x.is_file()]
+    monkeypatch.setattr(storage.shutil, "copy2", real_copy)
+
+    # 前の置換表を消せない（ほかのアプリが開いている）：2つに分かれないよう、写したほうを消す
+    real_unlink = Path.unlink
+
+    def locked(self, *args, **kw):
+        if self == p1:
+            raise PermissionError("in use")
+        return real_unlink(self, *args, **kw)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    assert move_tables(a, b) == (0, 2)
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert sorted(x.relative_to(a) for x in a.rglob("*") if x.is_file()) == before
+    assert not [x for x in b.rglob("*") if x.is_file()]
+    assert store.load(p1).case_name == "事件1"
 
 
 def test_output_folder_must_not_be_inside_table_folder(tmp_path):

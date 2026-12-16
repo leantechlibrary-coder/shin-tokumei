@@ -142,7 +142,14 @@ class SettingsDialog(QDialog):
 
     # ---- 保存先 -------------------------------------------------------
 
+    EDITORS_OPEN = ("PDF・Word/Excelの画面が開いている間は、置換表の保存先を変えられません"
+                    "（開いている画面の置換表が前の保存先に残り、置換表が2つに分かれるため）。"
+                    "その画面を閉じてから変えてください。")
+
     def choose_folder(self) -> None:
+        if self.ctx.editors:
+            messages.warn(self, "置換表の保存先", self.EDITORS_OPEN)
+            return
         d = QFileDialog.getExistingDirectory(self, "置換表の保存先", self.folder_edit.text())
         if d:
             self.set_folder(Path(d))
@@ -247,6 +254,9 @@ class SettingsDialog(QDialog):
                     messages.warn(self, "設定", str(e))
                     return
         old_folder = self.ctx.settings.table_folder or ""
+        if folder and folder != old_folder and self.ctx.editors:
+            messages.warn(self, "置換表の保存先", self.EDITORS_OPEN)
+            return
         move = False
         if folder and old_folder and folder != old_folder and TableStore(Path(old_folder), self.ctx.protector).table_paths():
             move = messages.confirm(
@@ -272,6 +282,8 @@ class SettingsDialog(QDialog):
             applog.stage("tables_moved")
             if failed:
                 messages.warn(self, "置換表の保存先",
-                              f"{failed}件のファイルを移せませんでした。前の保存先（{old_folder}）に残っています。")
+                              f"{failed}件のファイルを移せませんでした。移せなかった置換表と控えは、前の保存先"
+                              f"（{old_folder}）にそのまま残っています（新しい保存先には写していません）。"
+                              "ほかのアプリが開いていないか確かめてから、保存先を前に戻して、もう一度変えてください。")
         applog.stage("settings_saved")
         super().accept()
