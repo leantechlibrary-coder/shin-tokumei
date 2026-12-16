@@ -28,6 +28,7 @@ KEEP_BACKUPS = 5
 TABLE_FORMAT = "shin-tokumei-table"
 
 XLSX_HEADERS = ["記号", "実名", "種類"]
+RETIRED_HEADER = "使わない記号"
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -315,6 +316,9 @@ class TableStore:
         ws.title = "置換表"
         _put(ws, 1, 1, "事件名")
         _put(ws, 1, 2, table.case_name)
+        if table.retired:  # 前に使って消した記号（取り込んだあとも使い回さないように）
+            _put(ws, 2, 1, RETIRED_HEADER)
+            _put(ws, 2, 2, "、".join(table.retired))
         for col, h in enumerate(XLSX_HEADERS, start=1):
             _put(ws, 3, col, h)
         for row, e in enumerate(table.entries, start=4):
@@ -362,6 +366,9 @@ class TableStore:
             raise StorageError("シンtokumeiで書き出したxlsxではないようです（1行目に事件名、3行目に記号・実名・種類）。")
         case_name = rows[0][1].strip() if len(rows[0]) > 1 else ""
         table = ReplacementTable(case_name=case_name or Path(src).stem)
+        if rows[1][:1] == (RETIRED_HEADER,) and len(rows[1]) > 1:
+            table.retired = [x for x in (sym.strip_brackets(v.strip()) for v in rows[1][1].split("、"))
+                             if sym.is_valid_symbol(x)]
         seen = set()
         for r in rows[3:]:
             r = tuple(r) + ("", "", "")

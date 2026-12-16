@@ -132,6 +132,14 @@ def test_export_neutralizes_formulas_and_import_roundtrips(tmp_path, protector, 
     back = store.import_xlsx(dest)
     assert back.case_name == t.case_name
     assert [(e.symbol, e.real, e.kind) for e in back.entries] == [(e.symbol, e.real, e.kind) for e in t.entries]
+    assert back.retired == []
+
+    # 前に使って消した記号も書き出して、取り込んだあとも使い回さない
+    t.remove_entry(t.entries.index(t.find("-1")))
+    assert t.retired
+    store.export_xlsx(t, dest)
+    back = store.import_xlsx(dest)
+    assert back.retired == t.retired
 
 
 def test_import_rejects_other_xlsx(tmp_path, protector):
