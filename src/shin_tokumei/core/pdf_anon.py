@@ -246,15 +246,21 @@ class AnonSession:
         """この作業で置換表に入れた語か（前から置換表にある語ではないか）。"""
         return key_of(text) in self.added
 
-    def reject(self, text: str) -> list[str]:
+    def added_row(self, e) -> bool:
+        """この作業で置換表に入れた行か。"""
+        row = (e.symbol, e.real, e.kind)
+        return any(row in rows for rows in self.added.values())
+
+    def reject(self, text: str, include_existing: bool = False) -> list[str]:
         """候補や番号を×にする（この作業のあいだは出さない）。置換表に入っていたら取り除く。
 
-        人名なら、その人の「氏だけ」「名だけ」の行も、ほかの人名がその字を使っていなければ取り除く
-        （残すと「山田」「太郎」だけが隠れ続けるため）。いつもの語句は置換表から消さない（この作業のあいだ
-        隠さないだけ）。戻り値：取り除いた行の記号。
+        取り除くのは、この作業で置換表に入れた行だけ。前から置換表にある行は include_existing=True の
+        ときだけ取り除く（画面で行を見せて聞いてから）。人名なら、その人の「氏だけ」「名だけ」の行も、
+        ほかの人名がその字を使っていなければ取り除く（残すと「山田」「太郎」だけが隠れ続けるため）。
+        いつもの語句は置換表から消さない（この作業のあいだ隠さないだけ）。戻り値：取り除いた行の記号。
         """
         k = key_of(text)
-        plan = self.reject_plan(text)
+        plan = [e for e in self.reject_plan(text) if include_existing or self.added_row(e)]
         self.rejected.add(k)
         self.auto_added.pop(k, None)
         self.added.pop(k, None)
@@ -265,7 +271,7 @@ class AnonSession:
         return [e.symbol for e in plan]
 
     def reject_plan(self, text: str) -> list:
-        """reject で置換表から取り除く行（取り除く前に画面で知らせるため）。"""
+        """reject で置換表から取り除きうる行（前からある行も含む。取り除く前に画面で知らせるため）。"""
         main = self.find(text)
         if main is None or main.kind == KIND_FIXED:
             return []
@@ -283,6 +289,10 @@ class AnonSession:
                 if e.symbol == part + letter and clean_real(e.real) in clean_real(main.real):
                     out.append(e)
         return out
+
+    def existing_rows(self, text: str) -> list:
+        """reject_plan のうち、前から置換表にある行（この作業で入れたものではない行）。"""
+        return [e for e in self.reject_plan(text) if not self.added_row(e)]
 
     def fuzzy_same(self, text: str, base: str) -> None:
         """1文字違いを読み違いとして、元の語と同じ記号にする。"""

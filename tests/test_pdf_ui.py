@@ -30,6 +30,13 @@ def said(monkeypatch):
     monkeypatch.setattr(messages, "warn", lambda p, t, x: log["warn"].append(x))
     monkeypatch.setattr(messages, "error", lambda p, t, x: log["error"].append(x))
     monkeypatch.setattr(messages, "confirm", lambda p, t, x, yes="はい", no="やめる": log["confirm"].append(x) or True)
+    log["choose"] = []
+    log["pick"] = [0]  # choose の答え（先頭から使う）。None は「やめる」
+
+    def choose(p, t, x, options, cancel="やめる"):
+        log["choose"].append(x)
+        return log["pick"].pop(0) if log["pick"] else None
+    monkeypatch.setattr(messages, "choose", choose)
     return log
 
 
@@ -314,6 +321,31 @@ def test_fast_mode_auto_box_can_be_removed(qtbot, ctx, splitter, tmp_path, said,
     assert "高橋花子" in text and "山田太郎" in text
     saved = ctx.table_store().load(path)
     assert all(e.real not in ("高橋花子", "高橋", "花子") for e in saved.entries)
+
+
+def test_fast_drop_keeps_rows_that_were_already_in_table(qtbot, ctx, splitter, tmp_path, said):
+    """前から置換表にある「山田」（氏A）を含む語（山田　あて）を外しても、聞かずに「山田」を消さない。"""
+    store = ctx.table_store()
+    t, path = store.create("山田事件")
+    t.add_entry("山田", "氏", splitter)
+    store.save(t, path)
+    lines = ["原告　山田　あて", "この書面は架空の事件のテスト用です。山田の話。"]
+    src = make_pdf(tmp_path / "訴状.pdf", [lines])
+    w = PdfWindow(ctx, t, path, [src], fast=True, ocr_factory=make_tiny_ocr)
+    qtbot.addWidget(w)
+    w.start()
+    qtbot.waitUntil(lambda: w.status[id(w.jobs[0])] == STATUS_DONE and _idle(w), timeout=30000)
+    assert w.session.find("山田あて") is not None
+
+    said["pick"] = [None]  # やめる：何も変えない
+    w.view.hit_drop.emit("山田あて")
+    assert said["choose"] and "「山田」" in said["choose"][-1]
+    assert w.session.find("山田あて") is not None and w.session.find("山田") is not None
+
+    said["pick"] = [0]  # この画面で入れた行だけ外す
+    w.view.hit_drop.emit("山田あて")
+    assert w.session.find("山田あて") is None and w.session.find("あて") is None
+    assert w.session.find("山田") is not None and w.session.find("山田").symbol == "氏A"
 
 
 def test_review_mode_auto_box_menu_has_no_remove(qtbot, ctx, splitter, tmp_path, said):

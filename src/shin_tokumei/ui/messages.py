@@ -25,6 +25,16 @@ def confirm(parent: QWidget | None, title: str, text: str, yes: str = "はい", 
     return box.clickedButton() is yes_btn
 
 
+def choose(parent: QWidget | None, title: str, text: str, options: list[str], cancel: str = "やめる") -> int | None:
+    """いくつかの中から選んでもらう。選んだ番号（options の順）か、やめたら None。"""
+    box = QMessageBox(QMessageBox.Icon.Question, title, text, parent=parent)
+    buttons = [box.addButton(o, QMessageBox.ButtonRole.AcceptRole) for o in options]
+    box.addButton(cancel, QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    clicked = box.clickedButton()
+    return next((i for i, b in enumerate(buttons) if b is clicked), None)
+
+
 def open_files(parent: QWidget | None, title: str, filter_: str, start_dir: str = "") -> list[str]:
     from PyQt6.QtWidgets import QFileDialog
 

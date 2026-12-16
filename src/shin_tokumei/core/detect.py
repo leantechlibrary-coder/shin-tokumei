@@ -444,6 +444,7 @@ _AFTER_NAME = (r"(?=[はがのをにへともや、。,.()（）「」『』\[\]
 RE_NAME_CONTEXT = re.compile(
     "(?:" + "|".join(map(re.escape, _CONTEXT_SORTED)) + r")[:：]?\n?(" + _NAME_SHAPE + ")" + _AFTER_NAME)
 RE_NAME_HONOR = re.compile(r"(?<![一-鿿々])(" + _NAME_SHAPE + r")(?:さん|様|氏|君|ちゃん)")
+_KANJI_THEN_KANA_FULL = re.compile(_KANJI_NAME + r"+[ぁ-ゖァ-ヶー]+")
 RE_KANJI_THEN_KANA = re.compile(_KANJI_NAME + r"+(?=[ぁ-ゖァ-ヶー]+$)")
 # かなの名に見えても名前でないもの（「原告　本人　として」のような並び）
 _KANA_STOP = {"として", "について", "など", "から", "まで", "より", "ため", "こと", "もの", "ところ", "とき",
@@ -698,12 +699,27 @@ class Detector:
         def name_ok(a: int, b: int) -> bool:
             return _looks_like_name(cs[a:b], tok) or _spaced_kana_name(nt, a, b, tok)
 
-        for m in RE_NAME_CONTEXT.finditer(lined):
-            a, b = to_c[m.start(1)], to_c[m.end(1) - 1] + 1
+        # 行の区切りを残した文字列（行の終わりの名前）と、行をつないだ文字列（2行に分かれた名前「鬼頭／颯真」）の
+        # 両方で探し、両方の結果を使う。ただし行の前の部分がすでに「漢字＋かな」の名前の形なら（「山田　あて」の
+        # 次の行が「この」）、次の行の頭は名前の続きとみない
+        breaks = {to_c[i + 1] for i, ch in enumerate(lined) if ch == "\n" and i + 1 < len(lined) and to_c[i + 1] >= 0}
+
+        def spans(rx):
+            seen = set()
+            for m in rx.finditer(lined):
+                seen.add((to_c[m.start(1)], to_c[m.end(1) - 1] + 1))
+            for m in rx.finditer(cs):
+                a, b = m.start(1), m.end(1)
+                cut = next((k for k in range(a + 1, b) if k in breaks), None)
+                if cut is not None and _KANJI_THEN_KANA_FULL.fullmatch(cs[a:cut]):
+                    continue
+                seen.add((a, b))
+            return sorted(seen)
+
+        for a, b in spans(RE_NAME_CONTEXT):
             if name_ok(a, b):
                 out.append(_Found(a, b, KIND_PERSON, CANDIDATE, reason="前後の語から"))
-        for m in RE_NAME_HONOR.finditer(lined):
-            a, b = to_c[m.start(1)], to_c[m.end(1) - 1] + 1
+        for a, b in spans(RE_NAME_HONOR):
             for cw in _CONTEXT_SORTED:
                 if cs[a:b].startswith(cw) and b - a - len(cw) >= 2:
                     a += len(cw)

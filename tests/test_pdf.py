@@ -592,8 +592,37 @@ def test_reject_removes_name_parts_added_in_this_session(tmp_path, splitter):
     assert t.find("鈴木一郎") is None and t.find("一郎") is None
     assert t.find("鈴木") is not None  # 花子が使っている氏は残す
     assert key_of("鈴木一郎") in s.rejected
-    # 前から置換表にある語も、ほかの人名が使っていない氏だけ・名だけの行もいっしょに外す（画面では聞いてから）
+    # 前から置換表にある語は、聞かれて「外す」と答えたときだけ外す（ほかの人名が使っていない氏だけ・名だけの行も）
     assert not s.added_here("山田太郎")
-    assert [e.symbol for e in s.reject_plan("山田太郎")] == ["氏A名A", "氏A", "名A"]
-    s.reject("山田太郎")
+    assert [e.symbol for e in s.existing_rows("山田太郎")] == ["氏A名A", "氏A", "名A"]
+    assert s.reject("山田太郎") == []
+    assert s.find("山田太郎") is not None and t.find("山田") is not None and t.find("太郎") is not None
+    s.reject("山田太郎", include_existing=True)
     assert s.find("山田太郎") is None and t.find("山田") is None and t.find("太郎") is None
+
+
+def test_reject_keeps_existing_part_rows(splitter):
+    """前から置換表にある「山田」（氏A）を含む語を、この作業で人名として入れて外しても、「山田」は残す。"""
+    t = ReplacementTable("事件", [])
+    t.add_entry("山田", "氏", splitter)
+    s = AnonSession(t, splitter, fast=True)
+    s._add("山田　あて", "氏名")
+    main = s.find("山田あて")
+    assert main is not None and main.symbol.startswith("氏A名")
+    assert [e.real for e in s.existing_rows("山田あて")] == ["山田"]
+    removed = s.reject("山田あて")
+    assert main.symbol in removed
+    assert s.find("山田あて") is None and t.find("あて") is None
+    assert t.find("山田") is not None and t.find("山田").symbol == "氏A"
+
+
+def test_name_split_across_lines_is_hidden_whole(splitter):
+    """行をまたいだ氏名（「被告鬼頭」の次の行が「颯真は」）は、前と同じく氏名まるごとを候補にする。"""
+    from shin_tokumei.core.detect import Detector
+
+    t = ReplacementTable("事件", [])
+    hits = Detector(t).detect("被告鬼頭\n颯真は、東京に住む。")
+    assert [(key_of(h.text), h.status) for h in hits] == [("鬼頭颯真", CANDIDATE)]
+    # 行の前がすでに「漢字＋かな」の名前の形なら、次の行の頭はつなげない
+    hits = Detector(t).detect("原告　山田　あて\nこの書面は架空です。")
+    assert [key_of(h.text) for h in hits] == ["山田あて"]

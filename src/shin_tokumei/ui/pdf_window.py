@@ -1216,15 +1216,26 @@ class PdfWindow(QWidget):
         if self.current is None or self._busy or not word:
             return
         plan = self.session.reject_plan(word)
-        if plan and not self.session.added_here(word):
-            rows = "、".join(f"「{e.real}」{wrap(e.symbol)}" for e in plan)
-            if not messages.confirm(
-                self, "隠さない",
-                f"「{word}」は前から置換表に入っている語です。置換表から次の行を外すと、このあと匿名化するファイルでも"
-                f"隠れなくなります。外しますか？\n{rows}",
-                yes="置換表から外す", no="やめる"):
-                return
-        self.session.reject(word)
+        existing = self.session.existing_rows(word)
+        include_existing = False
+        if existing:
+            rows = "、".join(f"「{e.real}」{wrap(e.symbol)}" for e in existing)
+            note = (f"次の行は前から置換表に入っています。置換表から外すと、このあと匿名化するファイルでも"
+                    f"隠れなくなります。\n{rows}")
+            if len(existing) < len(plan):
+                pick = messages.choose(
+                    self, "隠さない", f"「{word}」を隠さないようにします。{note}",
+                    ["この画面で入れた行だけ外す", "前からの行も外す"])
+                if pick is None:
+                    return
+                include_existing = pick == 1
+            else:
+                if not messages.confirm(
+                        self, "隠さない", f"「{word}」を隠さないようにします。{note}\n外しますか？",
+                        yes="置換表から外す", no="やめる"):
+                    return
+                include_existing = True
+        self.session.reject(word, include_existing=include_existing)
         self._after_change()
 
     def _on_box_reset(self, key) -> None:
