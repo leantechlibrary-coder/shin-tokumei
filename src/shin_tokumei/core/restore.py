@@ -49,6 +49,8 @@ _DROPPED = re.compile(r"(?<![A-Za-z0-9])([A-Z]{1,3})(さん|氏|様|社)(?![\u34
 _LETTERS_ONLY = re.compile(r"(?<![A-Za-z0-9])([A-Z]{1,3})(?![A-Za-z0-9])")
 # 記号の連番（末尾の英大文字）
 _TRAILING = re.compile(r"^(.*?)([A-Z]+)$")
+# 英字を含むラベル（FAX番号）。長いものから
+_ASCII_LABELS = sorted((lab for lab in LABELS.values() if re.search(r"[A-Za-z]", lab)), key=len, reverse=True)
 
 
 @dataclass
@@ -101,7 +103,9 @@ class Restorer:
             if e.kind == KIND_FIXED:
                 fixed.add(key)
                 continue
-            for letters in dict.fromkeys(re.findall(r"[A-Z]+", key)):
+            # 連番の英字だけを見る（「FAX番号A」の FAX はラベルの一部。本文の「FAX」に印を付けない）
+            body = next((key[len(lab):] for lab in _ASCII_LABELS if key.startswith(lab)), key)
+            for letters in dict.fromkeys(re.findall(r"[A-Z]+", body)):
                 self.by_letters.setdefault(letters, []).append(e.symbol)
             m = _TRAILING.match(key)
             if m and m.group(1) and m.group(1) not in ("氏", "名") and not re.search(r"[A-Za-z]", m.group(1)):

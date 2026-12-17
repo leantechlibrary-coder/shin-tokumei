@@ -285,7 +285,7 @@ def test_number_inside_longer_number_is_not_a_leftover():
     t = table()
     keys = check_keys(t)
     syms = known_symbols(t)
-    assert not find_leftovers_in_text("番号91234567", keys, set(), syms)
+    assert not find_leftovers_in_text("残高91234567", keys, set(), syms)
     assert find_leftovers_in_text("番号 1234567 です", keys, set(), syms)
 
 
@@ -364,3 +364,45 @@ def test_docx_split_shape_text_and_table_alt_text():
     assert_nothing_left(out)
     doc = parts_of(out)["word/document.xml"].decode()
     assert "図形の中の【氏A名A】" in doc and 'w:val="【氏A名A】の一覧"' in doc
+
+
+def test_numbers_in_text_file_are_hidden_but_amounts_kept(tmp_path, splitter):
+    src = tmp_path / "a.txt"
+    src.write_text("証明書番号 AB-1234-5678\nFAX 03-1234-5679\n控え 0012345\n請求額は1,234,567円、120cm、第3条。\n",
+                   encoding="utf-8")
+    t = ReplacementTable("事件", [])
+    s = office_anon.new_session(t, splitter)
+    job = office_anon.OfficeJob(src)
+    office_anon.load(s, job)
+    assert [(g[0], g[1]) for g in s.candidate_groups(job)] == [("0012345", "番号")]
+    s.accept("0012345", "番号")
+    s.analyze(job)
+    res = office_anon.export(job, t, tmp_path / "out", s.rejected)
+    out = res.output.read_text(encoding="utf-8")
+    assert out == "証明書番号 【番号A】\nFAX 【FAX番号A】\n控え 【番号B】\n請求額は1,234,567円、120cm、第3条。\n"
+
+
+def test_conditional_format_ids_are_not_numbers_left_over():
+    """条件付き書式（データバー）の識別子 {00000000-000E-…} は目に見える文字ではない。番号として書き出しを止めない。"""
+    t = table()
+    src = make_xlsx()
+    sheet = parts_of(src)["xl/worksheets/sheet1.xml"].decode()
+    cf = ('<conditionalFormatting sqref="B2"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/>'
+          '<cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"'
+          ' xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">'
+          '<x14:id>{00000000-000E-0000-0000-000001000000}</x14:id></ext></extLst></cfRule></conditionalFormatting>')
+    sheet = sheet.replace("</sheetData>", "</sheetData>" + cf, 1)
+    out = anonymize("xlsx", _with_parts(src, {"xl/worksheets/sheet1.xml": sheet}), t)
+    assert find_leftovers("xlsx", out, t) == []
+
+
+def test_csv_number_after_a_comma_is_hidden(tmp_path, splitter):
+    src = tmp_path / "a.csv"
+    src.write_text("氏名,番号\n山田,AB-1234-5678\n", encoding="utf-8")
+    t = ReplacementTable("事件", [])
+    s = office_anon.new_session(t, splitter)
+    job = office_anon.OfficeJob(src)
+    office_anon.load(s, job)
+    res = office_anon.export(job, t, tmp_path / "out", s.rejected)
+    assert "AB-1234" not in res.output.read_text(encoding="utf-8")
+    assert find_leftovers_in_text("山田,AB-1234-5678", [], set(), set())

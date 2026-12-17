@@ -757,3 +757,56 @@ def test_fast_other_name_one_kana_longer_than_a_row_is_hidden_whole(tmp_path):
     text = _out_text(res)
     assert "田中" not in text and "ゆき" not in text
     assert "】にも聞いた" in text and "】ねにも" not in text
+
+
+NUMBER_LINES = ["証明書番号 AB-1234-5678、照会番号：1234567890", "FAX 03-1234-5679", "控え 0012345",
+                "請求額は1,234,567円、長さ120cm、甲第12号証、第3条。"]
+
+
+def test_review_numbers_are_hidden_and_unclear_ones_are_candidates(tmp_path, splitter):
+    """見出しの後ろの番号は自動で置換表に入り、数字だけの番号は推定の候補になる。金額・単位つき・条文は残す。"""
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, splitter, "a.pdf", NUMBER_LINES, t)
+    assert t.find("AB-1234-5678").symbol == "番号A" and t.find("1234567890").symbol == "番号B"
+    assert t.find("03-1234-5679").symbol == "FAX番号A"
+    assert [(g[0], g[1]) for g in s.candidate_groups(job)] == [("0012345", "番号")]
+    assert t.find("0012345") is None
+    s.accept("0012345", "番号")
+    s.analyze(job)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    for real in ("AB-1234", "1234567890", "03-1234-5679", "0012345"):
+        assert real not in text
+    assert "【FAX番号A】" in text and "【番号C】" in text
+    assert "1,234,567円" in text and "120cm" in text and "甲第12号証" in text and "第3条" in text
+
+
+def test_fast_hides_unclear_numbers_too(tmp_path, splitter):
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, splitter, "a.pdf", NUMBER_LINES, t)
+    s.fast = True
+    s.analyze(job)
+    assert t.find("0012345").kind == "番号"
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "0012345" not in text and "1234567890" not in text and "1,234,567円" in text
+
+
+def test_number_left_in_image_blocks_export(tmp_path, splitter):
+    """確かめ直しのOCRで、見出しの後ろの番号が残っていれば書き出さない。"""
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["この書面は、番号の確かめ直しを試すための架空の文書です。"], t)
+    ocr = FakeOcr([OcrLine("照会番号 9876543210", [(10, 10), (300, 10), (300, 40), (10, 40)], 0.99, None)])
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert res.output is None
+
+
+def test_short_number_after_label_does_not_break_case_number_or_dates(tmp_path, splitter):
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["請求書No. 2023 の写しを添付します。", "2023年(ワ)第8901号 損害賠償請求事件",
+                                                        "2023年1月1日に支払った。"], t)
+    assert t.find("2023") is None
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "8901" not in text and "【事件番号A】" in text
+    assert "2023年1月1日" in text and "No. 2023" in text

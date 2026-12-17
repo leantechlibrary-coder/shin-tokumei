@@ -250,3 +250,13 @@ def test_same_kind_variants_still_restore_to_first(table):
     e = table.entries[-1]
     table.update_entry(table.entries.index(e), symbol="会社A")
     assert restore(table, "【会社A】").text == "株式会社さくら商事"
+
+
+def test_fax_and_other_number_symbols_are_restored(table):
+    table.add_entry("03-1234-5679", "FAX番号")
+    table.add_entry("AB-1234-5678", "番号")
+    r = restore(table, "FAXは【FAX番号A】、証明書は【番号A】です。FAXで送ります。")
+    assert r.text == "FAXは03-1234-5679、証明書はAB-1234-5678です。FAXで送ります。"
+    assert r.count(EXACT) == 2 and r.count(MARK) == 0  # 本文の「FAX」には印を付けない
+    assert changed(restore(table, "FAX番号A と【ＦＡＸ番号Ａ】")) == [
+        ("FAX番号A", "03-1234-5679"), ("【ＦＡＸ番号Ａ】", "03-1234-5679")]
