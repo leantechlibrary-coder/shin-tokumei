@@ -181,3 +181,63 @@ def test_kana_after_name_that_is_not_a_given_name_is_left_out():
     assert found("原告　田中　ゆき") == ["田中ゆき"]
     assert found("被告　田中　さくらは、") == ["田中さくら"]
     assert found("被告　田中　ユキは") == ["田中ユキ"]
+
+
+def test_kana_given_names_ending_in_no_or_to_are_kept_whole():
+    """「の」「と」で終わるかなの名や、辞書で名詞にならないかなの名も、まるごと拾う（ひなの・このは・かのん）。"""
+    t = ReplacementTable("事件", [])
+
+    def found(text):
+        return [key_of(h.text) for h in Detector(t).detect(text) if h.status == CANDIDATE]
+
+    assert found("被告　田中　ひなのは、") == ["田中ひなの"]
+    assert found("原告　田中　このは") == ["田中このは"]
+    assert found("原告　田中　このはは、") == ["田中このは"]
+    assert found("原告　田中　かのん") == ["田中かのん"]
+    assert found("原告　田中　かのんは、") == ["田中かのん"]
+    assert found("被告　田中　ゆきのが") == ["田中ゆきの"]
+    assert found("原告　田中　ひなのさんは") == ["田中ひなの"]
+    assert found("原告　田中　ゆきとは、") == ["田中ゆきと"]
+    assert found("原告　田中　はるのは、") == ["田中はるの"]
+    assert found("原告田中ののかに") == ["田中ののか"]
+    assert found("田中かのんさん") == ["田中かのん"]
+    # 後ろに「代理人」などが続く「の」は助詞として外す。行が変わるときは外さない
+    assert found("原告田中さくらの代理人") == ["田中さくら"]
+    assert found("原告　田中　ひなの\n代理人弁護士　甲") == ["田中ひなの"]
+
+
+def test_kana_that_is_grammar_after_a_surname_is_still_left_out():
+    """かなの名を広く拾っても、氏の後ろの助詞・助動詞・動詞・副詞の形は名前に入れない（「あて」「より」の直しも保つ）。"""
+    t = ReplacementTable("事件", [])
+
+    def found(text):
+        return [key_of(h.text) for h in Detector(t).detect(text) if h.status == CANDIDATE]
+
+    for text, want in (("原告　山田太郎　あて", ["山田太郎"]), ("原告　山田　より", ["山田"]),
+                       ("被告山田である。", ["山田"]), ("被告山田でした。", ["山田"]),
+                       ("被告山田がいうように", ["山田"]), ("原告山田とは、", ["山田"]),
+                       ("原告山田からは", ["山田"]), ("原告山田のみ", ["山田"]), ("被告山田ではない", ["山田"]),
+                       ("原告山田はその主張を", ["山田"]), ("原告山田はなお", ["山田"]), ("原告山田はまだ", ["山田"]),
+                       ("被告山田やその家族", ["山田"]), ("原告山田とともに", ["山田"]), ("原告山田らは", ["山田"]),
+                       ("原告山田太郎はその後", ["山田太郎"]), ("原告山田の代理人", ["山田"]),
+                       ("被告　答弁　します", []),
+                       # 名の頭が助詞と同じ字でも、後ろまで読んで助詞なら氏だけ（「山田はす」にしない）
+                       ("原告山田はすでに支払った", ["山田"]), ("原告山田はみとめる", ["山田"]),
+                       ("原告山田はしらない", ["山田"]), ("原告山田はとても困った", ["山田"]),
+                       ("原告山田はいま、", ["山田"]), ("原告山田はいた。", ["山田"]),
+                       ("原告山田くんは", ["山田"])):
+        assert found(text) == want, text
+    # 頭が助詞と同じ字のかなの名は拾う
+    for text, want in (("原告田中はるかは、", ["田中はるか"]), ("原告田中のぞみは、", ["田中のぞみ"]),
+                       ("原告田中はなが来た", ["田中はな"]), ("原告田中ともみは", ["田中ともみ"]),
+                       ("原告田中はやとは", ["田中はやと"])):
+        assert found(text) == want, text
+
+
+def test_name_without_end_particle():
+    from shin_tokumei.core.detect import name_without_end_particle
+
+    assert name_without_end_particle("田中かのんと") == ("田中かのん", "かのんと")
+    assert name_without_end_particle("田中　ひなの") == ("田中　ひな", "ひなの")
+    assert name_without_end_particle("田中さくら") is None
+    assert name_without_end_particle("山田太郎") is None

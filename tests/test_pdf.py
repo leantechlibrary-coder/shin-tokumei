@@ -662,3 +662,62 @@ def test_fast_name_followed_by_ate_hides_surname_and_keeps_common_words(tmp_path
     text = _out_text(res)
     assert "山田" not in text and "太郎" not in text
     assert "被告あての書面" in text and "本日より" in text
+
+
+def test_fast_kana_given_names_ending_in_no_are_hidden_whole(tmp_path):
+    """fastで「田中　ひなのは」「田中　かのん」を入れると、名の「の」「のん」まで隠れる（「ひな」だけにならない）。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["被告　田中　ひなのは、架空の人物です。", "原告　鈴木　かのん",
+                                                "この書面は架空の事件のテスト用です。"], t)
+    s.fast = True
+    s.analyze(job)
+    reals = {e.real.replace(" ", "").replace("\u3000", "") for e in t.entries}
+    assert "田中ひなの" in reals and "鈴木かのん" in reals
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "ひなの" not in text and "かのん" not in text and "田中" not in text and "鈴木" not in text
+
+
+def test_fast_surname_followed_by_particle_and_word_keeps_surname_row(tmp_path):
+    """fastで「原告山田はすでに支払った」を「山田はす」として入れない。山田の行が入り、ほかの「山田」も隠れる。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["原告山田はすでに支払った。", "被告鈴木はみとめる。",
+                                                "なお、山田の事務所と鈴木の自宅は架空です。"], t)
+    s.fast = True
+    s.analyze(job)
+    reals = {key_of(e.real) for e in t.entries}
+    assert "山田" in reals and "鈴木" in reals
+    assert not any(r.startswith(("山田は", "鈴木は")) for r in reals)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "山田" not in text and "鈴木" not in text
+    assert "すでに支払った" in text and "みとめる" in text
+
+
+def test_fast_name_with_trailing_to_also_hides_the_name_without_it(tmp_path):
+    """fastで「田中かのんとは」を「田中かのんと」として入れても、「田中かのん」と氏の「田中」も同じ人として入る。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["原告田中かのんとは、架空の人物です。",
+                                                "田中かのん、鈴木一郎の両名は、この書面のテスト用です。"], t)
+    s.fast = True
+    s.analyze(job)
+    full = t.find("田中かのんと")
+    assert full is not None
+    short = t.find("田中かのん")
+    assert short is not None and short.symbol == full.symbol
+    assert t.find("田中") is not None
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "田中" not in text and "かのん" not in text
