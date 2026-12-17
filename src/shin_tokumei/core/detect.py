@@ -274,8 +274,9 @@ RE_LABELED_NUMBER = re.compile(
     r"(" + _NUM_VALUE + r"(?: \d{3,}(?:-\d+)*)*)(?![A-Za-z0-9])")  # 空白で区切った番号（1234 5678 9012）も
 # 見出しの「番号」の前がこの語なら、ほかの種類（電話番号・口座番号など）で調べるので、ここでは見ない
 _OTHER_NUMBER_LABELS = ("電話", "FAX", "Fax", "fax", "ファクス", "ファックス", "郵便", "口座", "事件", "携帯")
+# カンマの前後は見る（CSVの「山田,AB-1234-5678」）。3桁ごとのカンマ区切りの数は6桁以上の並びにならない
 RE_NUMBER_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9\-,/:@_])(?<!\d\.)(" + _NUM_VALUE + r")(?![A-Za-z0-9@_]|[-.,/:]\d)")
+    r"(?<![A-Za-z0-9\-/:@_])(?<!\d\.)(" + _NUM_VALUE + r")(?![A-Za-z0-9@_]|[-./:]\d)")
 # 数のすぐ後ろ・すぐ前に付く単位（付いていれば、番号ではなく量・金額・日付とみる）
 _MEASURE_AFTER = tuple("円%％万億千兆日月年歳才件個人名枚回台本冊通点倍頁行条項号次期階度℃㎡坪分秒") + (
     "時間", "ヶ月", "か月", "カ月", "ページ", "ドル", "ユーロ", "箇所", "メートル", "キロ", "グラム", "リットル")
@@ -283,6 +284,8 @@ _MEASURE_BEFORE = tuple("¥￥$＄€£第約")
 # 数字のあとに付いた英字の単位（123456cm）
 _ASCII_UNIT = re.compile(r"\d+(?:cm|mm|km|m|kg|mg|g|ml|mL|L|kWh|kW|W|V|A|MB|GB|KB|TB|px|pt|dB|Hz|kHz|MHz|GHz)")
 _DATE_TOKEN = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{4}")
+# 識別子（GUID。Excelの条件付き書式の {00000000-000E-0000-0000-000001000000} など）は番号とみない
+_GUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 
 
 def _digits(s: str) -> int:
@@ -318,17 +321,25 @@ def other_numbers(norm: str) -> list[tuple[int, int, str, str]]:
         head = norm[max(0, m.start() - 6):m.start()]
         if m.group(0).startswith("番号") and head.rstrip().endswith(_OTHER_NUMBER_LABELS):
             continue
-        if _digits(v) < 4 or _DATE_TOKEN.fullmatch(v) or _unit_after(norm, b, allow_go=True):
+        # 空白の後ろの数字が別の数（「受付番号 1234567 2024年1月1日」「No. 123456 500円」）なら、その前で切る
+        while " " in v and _unit_after(norm, b, allow_go=True):
+            v = v[:v.rindex(" ")]
+            b = a + len(v)
+        if _DATE_TOKEN.fullmatch(v) or _unit_after(norm, b, allow_go=True) or _ASCII_UNIT.fullmatch(v):
             continue
-        if _ASCII_UNIT.fullmatch(v):
+        # 数字だけの4桁（「請求書No. 2023」）は年と同じ形。置換表に入ると「2023年(ワ)第8901号」「2023年1月1日」の
+        # 年まで隠れるので、数字だけなら5桁以上にする（英字・ハイフンが混ざれば4桁から）
+        if _digits(v) < (5 if v.replace(" ", "").isdigit() else 4):
             continue
         put(a, b, PATTERN, "「番号」「No.」などの後ろの番号")
     for m in RE_NUMBER_TOKEN.finditer(norm):
         a, b = m.start(1), m.end(1)
         v = m.group(1)
         d = _digits(v)
-        if d < 6 or _DATE_TOKEN.fullmatch(v) or _ASCII_UNIT.fullmatch(v):
+        if d < 6 or _DATE_TOKEN.fullmatch(v) or _ASCII_UNIT.fullmatch(v) or _GUID.fullmatch(v):
             continue
+        if norm[a - 1:a] == "{" and norm[b:b + 1] == "}":
+            continue  # {…} で囲んだ識別子
         if _unit_after(norm, b) or _unit_before(norm, a):
             continue
         if v.isdigit():
@@ -341,6 +352,8 @@ def other_numbers(norm: str) -> list[tuple[int, int, str, str]]:
         put(a, b, PATTERN, "英字やハイフンの混ざった番号")
     return out
 
+
+_CASE_NUMBER = dict(PATTERNS)["事件番号"]
 
 _NUMBER_FORM = re.compile(r"[〒+]?[0-9\-().・/ー_~〜]+")
 
@@ -815,6 +828,23 @@ class Detector:
                             and not _within_symbol(cs, ci, cj, symbols):
                         claim(_Found(ci, cj, same[1], TABLE, same[0]))
 
+        # 事件番号は、置換表の短い語（「2023」など）より先に、ひとまとまりで見る
+        #（「2023年(ワ)第8901号」が「【番号A】年(ワ)第8901号」になって第8901号が見えたままにならないように）
+        key_rows = dict(keys)
+        for m in _CASE_NUMBER.finditer(nt.norm):
+            cr = nt.compact_range(m.start(), m.end())
+            if not cr:
+                continue
+            ci, cj = cr[0], cr[-1] + 1
+            w = cs[ci:cj]
+            if w in self.rejected or not free(ci, cj) or _within_symbol(cs, ci, cj, symbols):
+                continue
+            row = key_rows.get(w)
+            if row:
+                claim(_Found(ci, cj, row[1], TABLE, row[0]))
+            else:
+                claim(_Found(ci, cj, "事件番号", PATTERN))
+
         # 1・2. 置換表の語と1文字違い。長い語から順に、同じ長さの語の完全一致 → 1文字違いの順に探す
         #（「山田」だけの行より先に「山田太郎」と1文字違いの「山田次郎」を見る）
         by_len: dict[int, list] = {}
@@ -1073,12 +1103,14 @@ def check_keys(table: ReplacementTable) -> list[tuple[str, str]]:
 
 
 def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set[str],
-                           symbols: set[str]) -> list[tuple[str, int, int]]:
+                           symbols: set[str], others: bool = True) -> list[tuple[str, int, int]]:
     """文字の中に残っている置換表の語・番号：(語, 元の位置, 終わり)。
 
     置換表の記号【…】の中だけは見ない（元の文書の【申立人 山田太郎】のような【】の中は見る）。
     1文字の語は、隠すときと同じく「原告林」「林さん」のような形のときだけ数える。
     英数字の語は、前後が英数字に続くときは数えない（1234567 が 91234567 の中にあっても拾わない）。
+    others=False なら、決まった形でない番号（見出しの後ろ・英字やハイフンの混ざった番号）は見ない
+    （Word・ExcelのXMLの中の識別子 {00000000-0001-…} などは、目に見える文字ではないため）。
     """
     nt = NormText(text)
     cs = nt.compact
@@ -1104,7 +1136,7 @@ def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set
                 continue
             s, e = nt.span_from_norm(m.start(), m.end())
             out.append((w, s, e))
-    for a, b, status, _reason in other_numbers(nt.norm):
+    for a, b, status, _reason in (other_numbers(nt.norm) if others else []):
         cr = nt.compact_range(a, b)
         if status != PATTERN or not cr:
             continue

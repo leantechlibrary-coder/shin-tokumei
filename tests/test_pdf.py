@@ -799,3 +799,14 @@ def test_number_left_in_image_blocks_export(tmp_path, splitter):
     ocr = FakeOcr([OcrLine("照会番号 9876543210", [(10, 10), (300, 10), (300, 40), (10, 40)], 0.99, None)])
     res = export(job, t, tmp_path / "out", ocr, s.rejected)
     assert res.output is None
+
+
+def test_short_number_after_label_does_not_break_case_number_or_dates(tmp_path, splitter):
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["請求書No. 2023 の写しを添付します。", "2023年(ワ)第8901号 損害賠償請求事件",
+                                                        "2023年1月1日に支払った。"], t)
+    assert t.find("2023") is None
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "8901" not in text and "【事件番号A】" in text
+    assert "2023年1月1日" in text and "No. 2023" in text

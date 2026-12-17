@@ -320,3 +320,25 @@ def test_amounts_dates_units_and_articles_are_kept():
         "約123456789人", "¥123456789", "https://example.jp/case/20240115123", "No. 1234 5678円",
     ]:
         assert _numbers(text) == [], text
+
+
+def test_four_digit_value_after_label_is_not_taken_as_a_number():
+    """「請求書No. 2023」の2023は年と同じ形。入れると「2023年(ワ)第8901号」「2023年1月1日」の年まで隠れる。"""
+    assert _numbers("請求書No. 2023") == []
+    assert _numbers("整理番号 A-1234") == [("A-1234", "番号", PATTERN)]
+
+
+def test_case_number_is_hidden_whole_even_with_a_short_table_number():
+    t = ReplacementTable("事件", [])
+    t.add_entry("2023", "番号")
+    assert _numbers("2023年(ワ)第8901号　損害賠償請求事件", t) == [("2023年(ワ)第8901号", "事件番号", PATTERN)]
+
+
+def test_number_followed_by_another_number_is_cut_before_it():
+    assert _numbers("受付番号 1234567 2024年1月1日受付") == [("1234567", "番号", PATTERN)]
+    assert _numbers("No. 123456 500円") == [("123456", "番号", PATTERN)]
+
+
+def test_numbers_in_csv_rows_and_guids():
+    assert _numbers("山田,AB-1234-5678,東京") == [("AB-1234-5678", "番号", PATTERN)]
+    assert _numbers("{00000000-000E-0000-0000-000001000000}") == []

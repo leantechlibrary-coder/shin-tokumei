@@ -2082,11 +2082,13 @@ class _Checker:
     def add(self, where: str, word: str) -> None:
         self.found.append(OfficeLeftover(where, word))
 
-    def check(self, where: str, text: str | None, patterns: bool = True) -> None:
-        """置換表の語と番号の形（patterns=False なら置換表の語だけ）が残っていないか。"""
+    def check(self, where: str, text: str | None, patterns: bool = True, others: bool = False) -> None:
+        """置換表の語と番号の形（patterns=False なら置換表の語だけ）が残っていないか。
+        others=True なら、決まった形でない番号（【番号A】にするもの）も見る。目に見える文字のまとまり（_ooxml の
+        読み取り・テキスト・CSV）だけにする。XMLの文字そのもの（条件付き書式の識別子など）では見ない。"""
         if not text or not text.strip():
             return
-        for word, _a, _b in find_leftovers_in_text(text, self.keys, self.rejected, self.symbols):
+        for word, _a, _b in find_leftovers_in_text(text, self.keys, self.rejected, self.symbols, others=others):
             if not patterns and key_of(word) not in self.key_set:
                 continue  # 属性の値（色・長さ・番号など）は番号の形では調べない
             self.add(where, word)
@@ -2287,7 +2289,7 @@ def find_leftovers(kind: str, data: bytes, table: ReplacementTable,
     if kind in ("txt", "csv"):
         text, _enc, _bom = _decode(data)
         for where, body in text_units(text, kind):
-            ch.check(where, body)
+            ch.check(where, body, others=True)
         if not ch.found:
             # 文字コードを読み違えていても見落とさないよう、バイトのままでも見る
             ch.check_bytes("ファイルの中（文字コードを変えて）", data, skip_ascii=True)
@@ -2295,7 +2297,7 @@ def find_leftovers(kind: str, data: bytes, table: ReplacementTable,
             wide = _wide_without_ascii(data)
             if wide is not None and wide[1] != _enc:
                 for where, body in text_units(wide[0], kind):
-                    ch.check(f"{where}（文字コードを変えて）", body)
+                    ch.check(f"{where}（文字コードを変えて）", body, others=True)
         return ch.found
     _check_package(Package(data), ch, 0)
     sink = Sink()
@@ -2304,7 +2306,7 @@ def find_leftovers(kind: str, data: bytes, table: ReplacementTable,
     except OfficeError as e:
         ch.add("ファイルの中", str(e))
     for u in sink.units:
-        ch.check(u.where, u.text)
+        ch.check(u.where, u.text, others=True)
     pkg = Package(data)
     for t in pkg.related("", "core-properties"):
         for el in pkg.xml(t):
