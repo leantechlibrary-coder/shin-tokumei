@@ -220,5 +220,24 @@ def test_kana_that_is_grammar_after_a_surname_is_still_left_out():
                        ("原告山田はその主張を", ["山田"]), ("原告山田はなお", ["山田"]), ("原告山田はまだ", ["山田"]),
                        ("被告山田やその家族", ["山田"]), ("原告山田とともに", ["山田"]), ("原告山田らは", ["山田"]),
                        ("原告山田太郎はその後", ["山田太郎"]), ("原告山田の代理人", ["山田"]),
-                       ("被告　答弁　します", [])):
+                       ("被告　答弁　します", []),
+                       # 名の頭が助詞と同じ字でも、後ろまで読んで助詞なら氏だけ（「山田はす」にしない）
+                       ("原告山田はすでに支払った", ["山田"]), ("原告山田はみとめる", ["山田"]),
+                       ("原告山田はしらない", ["山田"]), ("原告山田はとても困った", ["山田"]),
+                       ("原告山田はいま、", ["山田"]), ("原告山田はいた。", ["山田"]),
+                       ("原告山田くんは", ["山田"])):
         assert found(text) == want, text
+    # 頭が助詞と同じ字のかなの名は拾う
+    for text, want in (("原告田中はるかは、", ["田中はるか"]), ("原告田中のぞみは、", ["田中のぞみ"]),
+                       ("原告田中はなが来た", ["田中はな"]), ("原告田中ともみは", ["田中ともみ"]),
+                       ("原告田中はやとは", ["田中はやと"])):
+        assert found(text) == want, text
+
+
+def test_name_without_end_particle():
+    from shin_tokumei.core.detect import name_without_end_particle
+
+    assert name_without_end_particle("田中かのんと") == ("田中かのん", "かのんと")
+    assert name_without_end_particle("田中　ひなの") == ("田中　ひな", "ひなの")
+    assert name_without_end_particle("田中さくら") is None
+    assert name_without_end_particle("山田太郎") is None

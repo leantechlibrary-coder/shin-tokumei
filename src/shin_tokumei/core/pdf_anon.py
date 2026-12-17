@@ -25,7 +25,7 @@ from typing import Callable
 from . import applog
 from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, NormText, NumberKeys, key_of
 from .detect import check_keys as _check_keys, find_leftovers_in_text  # noqa: F401（テストと書き出しで使う）
-from .detect import known_symbols, names_in_filename
+from .detect import known_symbols, name_without_end_particle, names_in_filename
 from .paths import ANON_FOLDER_NAME, safe_filename
 from .pdf_text import PageText, PdfDoc, PdfError, _text_layer_chars, open_pdf, read_pdf
 from .reexport import place_output
@@ -161,7 +161,7 @@ class AnonSession:
                         self.auto_added[key_of(h.text)] = (clean_real(h.text), h.kind)
                         added = True
                 elif self.fast and h.status == CANDIDATE:
-                    added |= self._add(h.text, h.kind)
+                    added |= self._add(h.text, h.kind, guessed=True)
                 elif self.fast and h.status == FUZZY:
                     added |= self._add(h.text, h.kind)  # fastモードでは別人として扱う
             if self.fast:
@@ -176,15 +176,32 @@ class AnonSession:
         k = key_of(text)
         return next((e for e in self.table.entries if key_of(e.real) == k), None)
 
-    def _add(self, text: str, kind: str) -> bool:
+    def _add(self, text: str, kind: str, guessed: bool = False) -> bool:
+        """置換表に入れる。guessed は推定した候補（「田中かのんと」のように後ろの「と」「の」まで名前に入れた形なら、
+        それを除いた形も同じ記号で入れる）。"""
         real = clean_real(text)
         if not real or self.find(real) is not None:
             return False
         before = len(self.table.entries)
         if not self._add_entry(text, real, kind):
             return False
+        if guessed and kind == KIND_PERSON:
+            self._add_short_forms(real)
         self.added[key_of(real)] = [(e.symbol, e.real, e.kind) for e in self.table.entries[before:]]
         return True
+
+    def _add_short_forms(self, real: str) -> None:
+        """「田中かのんと」を入れたら「田中かのん」も同じ記号で入れる（名の行があれば名も）。と・のが助詞なら、
+        同じ書面のほかの「田中かのん」が見えたままになるため。名前の一部なら隠しすぎになるだけ。"""
+        forms = name_without_end_particle(real)
+        if forms is None:
+            return
+        short, kana = forms
+        if self.find(short) is None:
+            self.table.add_variant(short, real)
+        e = self.find(kana)
+        if e is not None and e.kind == KIND_MEI and self.find(kana[:-1]) is None:
+            self.table.add_variant(kana[:-1], e.real)
 
     def _add_entry(self, text: str, real: str, kind: str) -> bool:
         if kind in (KIND_PERSON,):
@@ -240,7 +257,7 @@ class AnonSession:
     def accept(self, text: str, kind: str) -> None:
         """候補を○にする（置換表に入れる）。"""
         self.rejected.discard(key_of(text))
-        self._add(text, kind)
+        self._add(text, kind, guessed=True)
 
     def added_here(self, text: str) -> bool:
         """この作業で置換表に入れた語か（前から置換表にある語ではないか）。"""

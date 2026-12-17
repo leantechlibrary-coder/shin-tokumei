@@ -455,7 +455,7 @@ _KANA_STOP = {"として", "について", "など", "から", "まで", "より
               "あて", "あてに", "あての", "あてで", "あたり", "ほど", "くらい", "ぐらい", "ずつ", "まえ", "あと",
               "ころ", "ごろ", "うち", "なか", "ほう", "かた", "がた", "どうし", "いわく", "さんへ", "へと", "にて",
               "らと", "らの", "らは", "らが", "などと", "である", "であり", "であって", "であった", "でない", "ではない",
-              "でなく", "ならば", "なので", "なのに", "において", "によれば", "による", "に対し"}
+              "でなく", "ならば", "なので", "なのに", "において", "によれば", "による", "に対し", "くん", "ちゃん", "さん"}
 # 名前の後ろに付いて名前に入ってしまう漢字（「山田太郎宛」の宛）
 _NAME_TAIL_KANJI = ("宛", "殿", "方")
 # かなの名の後ろに付いて外す助詞（「の」「と」は名前の一部のことが多いので入れない）
@@ -467,6 +467,10 @@ _NO_THEN_NOUN = ("代理人", "ほか", "外", "等", "及び", "並びに")
 # 名の頭の字が助詞と同じとき、その後ろがこの品詞の1語なら名前でない（山田はなお・山田はまだ）
 _PARTICLE_CHARS = "はがのをにへともや"
 _WORD_AFTER_PARTICLE_POS = {"副詞", "接続詞", "連体詞", "代名詞"}
+# 名の頭の助詞と同じ字のあとから、範囲の外まで続く語がこの品詞なら、頭の字は助詞（山田は＋すでに・みとめる）
+_NOUN_AFTER_PARTICLE = {"いま", "きょう", "あす", "あした", "きのう", "のち", "ここ", "そこ", "あそこ", "どこ", "みな",
+                        "みんな", "ひとり", "ふたり", "じぶん", "いずれ", "なに", "だれ", "いつ"}
+_WORD_PAST_NAME_POS = {"副詞", "接続詞", "連体詞", "代名詞", "動詞", "形容詞", "助動詞"}
 # 名前でない動詞の形（「答弁　します」「本人　あります」）
 _LIGHT_VERBS = {"為る", "居る", "有る", "おる", "言う", "成る", "致す", "出来る", "行う"}
 _VERB_ENDINGS = {"ます", "た", "れる", "られる", "せる", "させる", "ない", "たい", "ぬ", "ず"}
@@ -549,6 +553,8 @@ def _trim_name(cs: str, a: int, b: int, tok, breaks=frozenset()) -> tuple[int, i
         return a, b
     k = m.end()
     kana = w[k:]
+    if kana[0] in _PARTICLE_CHARS and _reads_as_particle(kana, cs[b:b + 12], tok):
+        return _trim_name(cs, a, a + k, tok)  # 「山田はすでに」の「は」は助詞：漢字の部分だけ
     if len(kana) >= 3 and kana[-1] in _NAME_END_PARTICLE:
         rest = list(tok.tokenize(kana[:-1]))
         if not (len(rest) == 1 and rest[0].part_of_speech()[0] in _NOT_NAME_WORD_POS):
@@ -578,6 +584,33 @@ def _kana_is_name(kana: str, tok) -> bool:
         if len(after) == 1 and after[0].part_of_speech()[0] in _WORD_AFTER_PARTICLE_POS:
             return False
     return True
+
+
+_RE_NAME_END_PARTICLE = re.compile(_KANJI_NAME + r"{1,4}[ 　]*(" + _HIRA + r"{2,}[との])")
+
+
+def name_without_end_particle(real: str) -> tuple[str, str] | None:
+    """「田中かのんと」「田中　ひなの」のように、かなの名の終わりが「と」「の」の氏名なら、それを除いた形と、
+    除く前のかなの名を返す（推定では「と」「の」を名前に残すので、助詞だったときのために両方を置換表に入れる）。"""
+    m = _RE_NAME_END_PARTICLE.fullmatch(real.strip())
+    if not m:
+        return None
+    return real.strip()[:-1], m.group(1)
+
+
+def _reads_as_particle(kana: str, after: str, tok) -> bool:
+    """氏の後ろのかなの頭（は・の・と…）が、後ろの文まで含めて読むと助詞になるか。
+
+    範囲の中だけで読むと「はす（蓮）」「はみ」のように名詞に見えても、後ろまで読めば「は＋すでに」
+    「は＋みとめる」と分かる。頭の1字のあとの語が範囲の外まで続く副詞・動詞などなら、頭は助詞とみる。
+    """
+    toks = list(tok.tokenize(kana + after))
+    if toks and len(toks[0].surface()) == 1 and _is_function_word(toks[0]):
+        return True
+    if kana[1:] in _NOUN_AFTER_PARTICLE or _is_verb_phrase(list(tok.tokenize(kana[1:]))):
+        return True  # 「山田はいま」「山田はいた」
+    rest = list(tok.tokenize(kana[1:] + after))
+    return bool(rest) and len(rest[0].surface()) > len(kana) - 1 and rest[0].part_of_speech()[0] in _WORD_PAST_NAME_POS
 
 
 def _is_function_word(t) -> bool:
