@@ -45,9 +45,11 @@ from ..core.office_anon import (
     new_session,
     preview_spans,
 )
+from ..core.storage import StorageError, check_output_folder
 from ..core.symbols import wrap
 from ..core.table import KINDS, KIND_FIXED, KIND_PERSON, ReplacementTable, TableError
 from . import messages
+from .screen import ElidedLabel, fit_to_screen
 
 NOTICE = ("書き出したファイルは目で確かめる前提です。見出しのない数字だけの口座番号や、"
           "表にも推定にも引っかからない名前は拾えません。見落としは、下の文の中で語を選んで追加してください。")
@@ -77,11 +79,10 @@ class OfficeWindow(QWidget):
         self.status: dict[int, str] = {}
         self.current: OfficeJob | None = None
         self.last_done: list[OfficeJob] = []
-        self.output_dir_choice: Path | None = Path(ctx.settings.last_output_dir) if ctx.settings.last_output_dir else None
+        self.output_dir_choice: Path | None = Path(ctx.settings.office_output_dir) if ctx.settings.office_output_dir else None
         if self.output_dir_choice is not None and not self.output_dir_choice.is_dir():
             self.output_dir_choice = None
         self.setWindowTitle(f"Word・Excel・その他を匿名化　{table.case_name}")
-        self.resize(1240, 800)
         self._build()
 
     # --- 組み立て ---
@@ -170,7 +171,7 @@ class OfficeWindow(QWidget):
         root.addWidget(split, 1)
 
         bottom = QHBoxLayout()
-        self.out_label = QLabel("")
+        self.out_label = ElidedLabel("")
         bottom.addWidget(self.out_label, 1)
         self.out_button = QPushButton("保存先を変える…")
         self.out_button.clicked.connect(self.choose_output_dir)
@@ -188,6 +189,7 @@ class OfficeWindow(QWidget):
     # --- 読み込み ---
 
     def start(self) -> None:
+        fit_to_screen(self, 1240, 800)
         self.show()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -415,17 +417,19 @@ class OfficeWindow(QWidget):
         if not d:
             return
         p = Path(d)
-        if self.ctx.settings.table_folder and _is_within(p, Path(self.ctx.settings.table_folder)):
-            messages.warn(self, "保存先", "置換表の保存先とは別の場所を選んでください。")
+        try:
+            check_output_folder(p, Path(self.ctx.settings.table_folder) if self.ctx.settings.table_folder else None)
+        except StorageError as e:
+            messages.warn(self, "保存先", str(e))
             return
         self.output_dir_choice = p
-        self.ctx.settings.last_output_dir = str(p)
+        self.ctx.settings.office_output_dir = str(p)
         self.ctx.save_settings()
         self._refresh_output_label()
 
     def reset_output_dir(self) -> None:
         self.output_dir_choice = None
-        self.ctx.settings.last_output_dir = None
+        self.ctx.settings.office_output_dir = None
         self.ctx.save_settings()
         self._refresh_output_label()
 
@@ -547,11 +551,3 @@ def _span_html(span) -> str:
     if span.kind == "candidate":
         return f'<span style="background:#dff5e1; color:#14532d; text-decoration: underline;">{t}</span>'
     return t
-
-
-def _is_within(p: Path, folder: Path) -> bool:
-    try:
-        p.resolve().relative_to(folder.resolve())
-        return True
-    except ValueError:
-        return False

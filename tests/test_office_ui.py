@@ -131,3 +131,25 @@ def test_anonymized_folder_files_are_refused(qtbot, ctx, tmp_path, said, monkeyp
     monkeypatch.setattr(messages, "open_files", lambda *a: [str(d / "x.docx")])
     win.start_feature(mw.FEATURE_OFFICE)
     assert said["warn"] and not win.windows
+
+
+def test_table_folder_cannot_change_while_editor_is_open(qtbot, ctx, tmp_path, said, finished, monkeypatch):
+    """Word・Excelの画面が開いている間は、置換表の保存先を変えない（置換表が2つに分かれるため）。"""
+    from shin_tokumei.ui.settings_dialog import SettingsDialog
+
+    a = tmp_path / "陳述書.docx"
+    a.write_bytes(make_docx(body=["原告 山田太郎 は、東京に住む。"], planted=False))
+    win, _ = _start(qtbot, ctx, monkeypatch, [a])
+    assert len(ctx.editors) == 1
+    old = ctx.settings.table_folder
+    dlg = SettingsDialog(ctx)
+    qtbot.addWidget(dlg)
+    dlg.choose_folder()
+    assert "閉じてから" in said["warn"][-1]
+    dlg.folder_edit.setText(str(tmp_path / "新しい表"))
+    dlg.accept()
+    assert ctx.settings.table_folder == old and "閉じてから" in said["warn"][-1]
+
+    editor = ctx.editors[0]
+    editor.close()
+    qtbot.waitUntil(lambda: not ctx.editors, timeout=5000)

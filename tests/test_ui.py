@@ -11,6 +11,7 @@ from openpyxl import load_workbook  # noqa: E402
 from shin_tokumei.context import AppContext  # noqa: E402
 from shin_tokumei.core.fixed_phrases import FixedPhrase  # noqa: E402
 from shin_tokumei.core.settings import SettingsStore  # noqa: E402
+from shin_tokumei.core.storage import StorageError  # noqa: E402
 from shin_tokumei.ui import messages  # noqa: E402
 from shin_tokumei.ui.first_run import FirstRunDialog  # noqa: E402
 from shin_tokumei.ui.main_window import (  # noqa: E402
@@ -141,6 +142,9 @@ def test_editor_edit_delete_save_and_export(qtbot, ctx, said, tmp_path, splitter
     loaded = store.load(path)
     assert [(e.symbol, e.real) for e in loaded.entries] == [("氏Z名Z", "山田 太朗"), ("氏A", "山田")]
 
+    ctx.settings.pdf_output_dir = str(tmp_path / "AIに渡す")
+    assert not dlg.export_to(tmp_path / "AIに渡す" / "表")  # 匿名化したファイルの書き出し先には出さない
+    assert not (tmp_path / "AIに渡す").exists()
     dest = tmp_path / "書き出し"
     assert dlg.export_to(dest)
     wb = load_workbook(tmp_path / "書き出し.xlsx")
@@ -189,6 +193,54 @@ def test_settings_dialog_phrases_and_warning(qtbot, ctx, said, tmp_path):
     dlg.accept()
     assert [p.symbol for p in ctx.load_phrases()] == ["代理人ヤマダ", "当事務所"]
     assert ctx.settings.clipboard_clear_seconds == 30
+
+
+def test_settings_dialog_shows_and_changes_output_folders(qtbot, ctx, said, tmp_path):
+    from shin_tokumei.ui.settings_dialog import DEFAULT_OUTPUT
+
+    dlg = SettingsDialog(ctx)
+    qtbot.addWidget(dlg)
+    assert dlg.output_edits["pdf_output_dir"].text() == DEFAULT_OUTPUT
+    assert dlg.output_edits["office_output_dir"].text() == DEFAULT_OUTPUT
+    assert not dlg.set_output("pdf_output_dir", tmp_path / "表" / "出す")  # 置換表の保存先の中は選べない
+    assert said["warn"]
+    assert dlg.set_output("pdf_output_dir", tmp_path / "PDF")
+    assert dlg.output_edits["pdf_output_dir"].text() == str(tmp_path / "PDF")
+    dlg.accept()
+    assert ctx.settings.pdf_output_dir == str(tmp_path / "PDF") and ctx.settings.office_output_dir is None
+    dlg2 = SettingsDialog(ctx)
+    qtbot.addWidget(dlg2)
+    dlg2.set_output("pdf_output_dir", None)  # 元のファイルの隣に戻す
+    dlg2.accept()
+    assert ctx.settings.pdf_output_dir is None
+
+
+def test_table_folder_and_output_folders_cannot_nest(qtbot, ctx, said, tmp_path):
+    """置換表の保存先と書き出し先は、どちら向きにも中に置けない。"""
+    dlg = SettingsDialog(ctx)
+    qtbot.addWidget(dlg)
+    assert dlg.set_output("pdf_output_dir", tmp_path / "AIに渡す")
+    assert not dlg.set_folder(tmp_path / "AIに渡す" / "表")  # 書き出し先の中に置換表
+    assert "書き出" in said["warn"][-1]
+    assert not dlg.set_output("office_output_dir", tmp_path)  # 置換表の保存先を中に含む書き出し先
+    dlg.accept()
+    assert ctx.settings.pdf_output_dir == str(tmp_path / "AIに渡す")
+    with pytest.raises(StorageError):
+        ctx.set_table_folder(tmp_path / "AIに渡す" / "表")
+    assert ctx.settings.table_folder == str(tmp_path / "表")
+
+
+def test_settings_dialog_moves_tables_when_folder_changes(qtbot, ctx, said, tmp_path):
+    store = ctx.table_store()
+    _t, path = store.create("事件")
+    dlg = SettingsDialog(ctx)
+    qtbot.addWidget(dlg)
+    assert dlg.set_folder(tmp_path / "新しい表")
+    said["answers"].append(True)  # 「移す」
+    dlg.accept()
+    assert any("移しますか" in c for c in said["confirm"])
+    assert ctx.settings.table_folder == str(tmp_path / "新しい表")
+    assert not path.exists() and (tmp_path / "新しい表" / path.name).exists()
 
 
 def test_settings_dialog_blocks_duplicates(qtbot, ctx, said):

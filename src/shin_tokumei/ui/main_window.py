@@ -125,7 +125,16 @@ class MainWindow(QMainWindow):
 
     def _keep(self, win) -> None:
         self.windows.append(win)
-        win.destroyed.connect(lambda _=None, w=win: self.windows.remove(w) if w in self.windows else None)
+        editor = isinstance(win, (PdfWindow, OfficeWindow))
+        if editor:
+            self.ctx.editor_opened(win)
+
+        def gone(_=None, w=win):
+            if w in self.windows:
+                self.windows.remove(w)
+            if editor:
+                self.ctx.editor_closed(w)
+        win.destroyed.connect(gone)
         win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
 

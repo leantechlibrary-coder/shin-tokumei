@@ -39,3 +39,15 @@ def test_phrases_are_encrypted(tmp_path, protector):
     # settings.json には実名を入れない
     store.save(Settings())
     assert "山田" not in store.settings_path.read_text(encoding="utf-8")
+
+
+def test_output_dirs_are_separate_and_old_setting_is_carried_over(tmp_path, protector):
+    (tmp_path / "settings.json").write_text(json.dumps({"last_output_dir": "C:/出す"}), encoding="utf-8")
+    store = SettingsStore(protector, tmp_path)
+    s = store.load()
+    assert s.pdf_output_dir == "C:/出す" and s.office_output_dir == "C:/出す"  # 前の版は1つだった
+    s.office_output_dir = None
+    store.save(s)
+    s2 = store.load()
+    assert s2.pdf_output_dir == "C:/出す" and s2.office_output_dir is None
+    assert "last_output_dir" not in json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))

@@ -243,10 +243,22 @@ def test_manual_mask_removes_text_from_text_layer(tmp_path, splitter):
 
 def test_no_overwrite(tmp_path, splitter):
     r1, t, job = _export_all(tmp_path, splitter)
-    r2 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())
+    other = PdfJob(job.path, doc=job.doc, filename_names=job.filename_names)  # 別の作業（前に書き出したものではない）
+    r2 = export(other, t, tmp_path / "匿名化済み", FakeOcr(), set())
     assert r2.output.name == "氏A名A_訴状(2).pdf"
     assert r1.output.exists()
     assert not [p for p in (tmp_path / "匿名化済み").iterdir() if p.name.endswith(".tmp")]
+
+
+def test_reexport_replaces_only_our_untouched_file(tmp_path, splitter):
+    r1, t, job = _export_all(tmp_path, splitter)
+    job.masks.append(Mask(0, (10, 10, 60, 30)))
+    r2 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())  # 同じ作業の書き出し直しは置き換える
+    assert r2.output == r1.output and r2.replaced == r1.output and not r2.old_notes
+    assert len(list((tmp_path / "匿名化済み").iterdir())) == 1
+    r2.output.write_bytes(r2.output.read_bytes() + b"%edited")  # 書き出したあとに直されたら残す
+    r3 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())
+    assert r3.output.name == "氏A名A_訴状(2).pdf" and r3.old_notes and r1.output.exists()
 
 
 def test_output_name(splitter):
@@ -301,6 +313,7 @@ def test_real_name_inside_source_brackets_is_hidden(tmp_path, splitter):
     assert pdf_anon.find_leftovers_in_text("【申立人 山田太郎】", keys, set(), syms)
     assert not pdf_anon.find_leftovers_in_text("【氏A名A】は", keys, set(), syms)
     line = OcrLine("【申立人山田太郎】", [(0, 0), (90, 0), (90, 10), (0, 10)], 0.99, None)
+    job.ocr_checked.clear()  # 前の確かめ直しの結果を使わず、OCRし直す
     res2 = export(job, t, tmp_path / "out", FakeOcr([line]), s.rejected)
     assert res2.output is None and any(lo.where == "画像" for lo in res2.leftovers)
 
@@ -422,3 +435,230 @@ def test_describe_block_says_what_stopped_export():
     assert "1文字だけ違う語（山田太朗）" in msg and "確認しながら匿名化" in msg
     msg = describe_block([Leftover("画像", 1, (0, 0, 1, 1), "山田"), Leftover("ファイル名", None, None, "鈴木花子")])
     assert "ファイル名に名前（鈴木花子）" in msg and "2ページ" in msg
+
+
+def test_tagged_mask_writes_symbol_in_image_and_text_layer(tmp_path, splitter):
+    r1, t, job = _export_all(tmp_path, splitter)
+    job.masks.append(Mask(0, (300, 700, 420, 730), symbol="氏A名A"))
+    job.masks.append(Mask(0, (300, 740, 420, 770)))
+    lines = pdf_anon.replaced_lines(job.doc.pages[0], [], [(m.rect, m.label) for m in job.masks])
+    words = [w for w, _ in lines]
+    assert all("【" not in w or w in ("【氏A名A】", "【マスク】") for w in words)
+    assert Mask(0, (0, 0, 1, 1), "電話番号A").label == "【電話番号A】" and Mask(0, (0, 0, 1, 1)).label == "【マスク】"
+
+
+def test_replaced_lines_uses_mask_labels(splitter):
+    from shin_tokumei.core.pdf_text import Char, PageText
+
+    chars = [Char(c, (10 + 10 * i, 10, 20 + 10 * i, 20)) for i, c in enumerate("甲乙丙丁")]
+    page = PageText(0, 200, 100, chars, "text")
+    lines = pdf_anon.replaced_lines(page, [], [((9, 9, 31, 21), "【氏名A】"), ((31, 9, 51, 21), "【マスク】")])
+    assert lines[0][0] == "【氏名A】【マスク】"
+    assert pdf_anon.replaced_lines(page, [], [(9, 9, 31, 21)])[0][0] == "【マスク】丙丁"  # 四角だけでも動く
+
+
+def test_moved_box_is_used_and_uncovering_is_reported(tmp_path, splitter):
+    r1, t, job = _export_all(tmp_path, splitter)
+    from shin_tokumei.core.detect import Detector
+
+    p = job.doc.pages[0]
+    h = next(h for h in Detector(t, set(), use_fuzzy=False, use_candidates=False).detect(p.text) if h.status == TABLE)
+    b = pdf_anon.hit_boxes(p, h)[0]
+    assert not b.moved and not b.uncovered
+    bigger = (b.rect[0] - 3, b.rect[1] - 3, b.rect[2] + 3, b.rect[3] + 3)
+    job.box_edits[b.key] = bigger
+    nb = pdf_anon.hit_boxes(p, h, job.box_edits)[0]
+    assert nb.rect == bigger and nb.moved and not nb.uncovered
+    assert pdf_anon.moved_off_boxes(job, t, set()) == []
+    job.box_edits[b.key] = (b.rect[0], b.rect[1], b.rect[0] + 2, b.rect[1] + 2)  # 小さくして文字が外れた
+    assert pdf_anon.hit_boxes(p, h, job.box_edits)[0].uncovered
+    assert pdf_anon.moved_off_boxes(job, t, set()) == [0]
+    # 文字の層は箱の場所にかかわらず置き換える（書き出す前の確かめ直しも文字の層を見る）
+    r2 = export(job, t, tmp_path / "匿名化済み", FakeOcr(), set())
+    assert r2.output is not None
+    assert "山田" not in pymupdf.open(str(r2.output))[0].get_text()
+
+
+# --- 書き出し直しの確かめ直し（前のOCRを使う） ---
+
+def _ocr_line_over(job, text, page=0):
+    """文字の層の位置に合わせたOCRの行（確かめ直しの画像の画素の座標）。"""
+    pg = job.doc.pages[page]
+    k = pg.text.index(text)
+    sc = pdf_anon.EXPORT_DPI / 72.0
+    boxes = [tuple(v * sc for v in c.bbox) for c in pg.chars[k:k + len(text)]]
+    poly = [(boxes[0][0], boxes[0][1]), (boxes[-1][2], boxes[0][1]), (boxes[-1][2], boxes[-1][3]), (boxes[0][0], boxes[-1][3])]
+    return OcrLine(text, poly, 0.99, boxes)
+
+
+def test_reexport_reuses_ocr_when_only_masks_were_added(tmp_path, splitter):
+    t = new_table(splitter, "山田 太郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告山田太郎は、東京に住む。", "被告は大阪に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    pg = job.doc.pages[0]
+
+    def over(word):
+        k = pg.text.index(word)
+        b = [c.bbox for c in pg.chars[k:k + len(word)]]
+        return (b[0][0], b[0][1], b[-1][2], b[-1][3])
+
+    job.masks.append(Mask(0, over("大阪")))
+    ocr = FakeOcr()
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None
+    assert ocr.calls == 1
+    job.masks.append(Mask(0, over("東京")))  # 手でマスクを足しただけ
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert res.output is not None and ocr.calls == 1  # 画像のOCRはやり直さない
+    assert "【マスク】に住む" in _out_text(res)
+    # 前に隠していた「大阪」のマスクを消すと、その場所が見えるので、OCRをやり直す
+    del job.masks[0]
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None
+    assert ocr.calls == 2
+
+
+def test_reexport_checks_old_ocr_with_new_words(tmp_path, splitter):
+    """あとで置換表に足した語も、前のOCRの行で調べる。いまの箱で隠れていればOCRし直さない。"""
+    t = new_table(splitter, "佐藤 一郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告四十物侑希は、東京に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    line = _ocr_line_over(job, "四十物侑希")
+    ocr = FakeOcr([line])
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None  # まだ置換表にない
+    s.accept("四十物侑希", "氏名")
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert res.output is not None and ocr.calls == 1  # 前の行の「四十物侑希」は、いまの箱で隠れている
+    assert "四十物" not in _out_text(res)
+
+
+def test_reexport_runs_ocr_again_when_new_word_is_not_covered(tmp_path, splitter):
+    """前のOCRの行に新しい語があり、いまの箱で隠れていなければ、OCRし直して確かめる（画像の中の名前など）。"""
+    t = new_table(splitter, "佐藤 一郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告は、東京に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    sc = pdf_anon.EXPORT_DPI / 72.0
+    line = OcrLine("四十物侑希", [(400 * sc, 600 * sc), (480 * sc, 600 * sc), (480 * sc, 615 * sc), (400 * sc, 615 * sc)],
+                   0.99, None)  # 文字の層にない場所（画像の中の名前のつもり）
+    ocr = FakeOcr([line])
+    assert export(job, t, tmp_path / "out", ocr, s.rejected).output is not None
+    t.add_person("四十物侑希", splitter, parts=("四十物", "侑希"))
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert ocr.calls == 2 and res.output is None and any(lo.where == "画像" for lo in res.leftovers)
+
+
+def test_page_with_boxes_added_over_leftovers_is_read_again(tmp_path, splitter):
+    """書き出しが止まって残りの場所に箱を足したページは、次の確かめ直しでOCRし直す（前のOCRを使い回さない）。"""
+    t = new_table(splitter, "佐藤 一郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf", ["原告は、東京に住む。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    sc = pdf_anon.EXPORT_DPI / 72.0
+    line = OcrLine("佐藤一郎", [(400 * sc, 600 * sc), (480 * sc, 600 * sc), (480 * sc, 615 * sc), (400 * sc, 615 * sc)],
+                   0.99, None)  # 文字の層にない場所（画像の中の名前のつもり）
+    ocr = FakeOcr([line])
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert res.output is None and ocr.calls == 1
+    assert pdf_anon.masks_for_leftovers(job, res.leftovers) >= 1
+    assert 0 not in job.ocr_checked
+    ocr.lines = []  # 箱で隠れたので、読み直すと見つからない
+    res = export(job, t, tmp_path / "out", ocr, s.rejected)
+    assert ocr.calls == 2 and res.output is not None
+
+
+def test_still_covered():
+    assert pdf_anon._still_covered([(10, 10, 20, 20)], [(5, 5, 15, 25), (15, 5, 25, 25)])
+    assert not pdf_anon._still_covered([(10, 10, 20, 20)], [(10, 10, 20, 15)])
+    assert pdf_anon._still_covered([], [])
+
+
+# --- fastモードの書き出し直し・自動の箱を外す ---
+
+def test_unchecked_reexport_skips_ocr_and_rechecks(tmp_path, splitter):
+    """fastモードの書き出し直し（check=False）は、OCRも確かめ直しもせずにそのままPDFにする。"""
+    line = OcrLine("原告山田太郎は", [(10, 10), (300, 10), (300, 40), (10, 40)], 0.99,
+                   [(10 + 40 * k, 10, 50 + 40 * k, 40) for k in range(7)])
+    res, t, job = _export_all(tmp_path, splitter)
+    assert res.output is not None and not res.unchecked
+    ocr = FakeOcr([line])  # 確かめ直しをすれば止まるOCR
+    job.masks.append(Mask(0, (300, 600, 380, 620)))
+    res2 = export(job, t, tmp_path / "匿名化済み", ocr, set(), check=False)
+    assert res2.output == res.output and res2.unchecked and res2.leftovers == []
+    assert ocr.calls == 0
+    text = _out_text(res2)
+    assert "山田" not in text and "【氏A名A】" in text  # 隠す場所の焼き込みと文字の層の置き換えは同じ
+
+
+def test_removed_hit_is_not_hidden_here_only(tmp_path, splitter):
+    t = new_table(splitter, "山田 太郎")
+    s, job = _review_job(tmp_path, splitter, "a.pdf",
+                         ["原告山田太郎は、被告山田太郎に会った。", "この書面は架空の事件のテスト用です。よろしくお願いします。"], t)
+    hits = [h for h in job.hits[0] if h.status == TABLE and key_of(h.text) == "山田太郎"]
+    assert len(hits) == 2
+    job.removed_hits.add((0, hits[1].start, hits[1].end))
+    assert [h.start for h in job.kept(0, job.hits[0]) if key_of(h.text) == "山田太郎"] == [hits[0].start]
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected, check=False)
+    text = _out_text(res)
+    assert text.count("山田太郎") == 1 and text.count("【氏A名A】") == 1
+    assert s.find("山田太郎") is not None  # 置換表は変えない
+
+
+def test_reject_removes_name_parts_added_in_this_session(tmp_path, splitter):
+    """fastで人名として入れた語を「隠さない」にすると、いっしょに入れた氏だけ・名だけの行も外す。"""
+    t = new_table(splitter, "山田 太郎")
+    s = AnonSession(t, splitter, fast=True)
+    s._add("鈴木 一郎", "氏名")
+    s._add("鈴木 花子", "氏名")  # 「鈴木」（氏）は一郎と同じ字を使う
+    sym_ichiro = t.find("鈴木一郎").symbol
+    assert t.find("一郎") is not None and t.find("鈴木") is not None
+    removed = s.reject("鈴木一郎")
+    assert sym_ichiro in removed
+    assert t.find("鈴木一郎") is None and t.find("一郎") is None
+    assert t.find("鈴木") is not None  # 花子が使っている氏は残す
+    assert key_of("鈴木一郎") in s.rejected
+    # 前から置換表にある語は、聞かれて「外す」と答えたときだけ外す（ほかの人名が使っていない氏だけ・名だけの行も）
+    assert not s.added_here("山田太郎")
+    assert [e.symbol for e in s.existing_rows("山田太郎")] == ["氏A名A", "氏A", "名A"]
+    assert s.reject("山田太郎") == []
+    assert s.find("山田太郎") is not None and t.find("山田") is not None and t.find("太郎") is not None
+    s.reject("山田太郎", include_existing=True)
+    assert s.find("山田太郎") is None and t.find("山田") is None and t.find("太郎") is None
+
+
+def test_reject_keeps_existing_part_rows(splitter):
+    """前から置換表にある「山田」（氏A）を含む語（山田　さくら）を、この作業で人名として入れて外しても、「山田」は残す。"""
+    t = ReplacementTable("事件", [])
+    t.add_entry("山田", "氏", splitter)
+    s = AnonSession(t, splitter, fast=True)
+    s._add("山田　さくら", "氏名")
+    main = s.find("山田さくら")
+    assert main is not None and main.symbol.startswith("氏A名")
+    assert [e.real for e in s.existing_rows("山田さくら")] == ["山田"]
+    removed = s.reject("山田さくら")
+    assert main.symbol in removed
+    assert s.find("山田さくら") is None and t.find("さくら") is None
+    assert t.find("山田") is not None and t.find("山田").symbol == "氏A"
+
+
+def test_name_split_across_lines_is_hidden_whole(splitter):
+    """行をまたいだ氏名（「被告鬼頭」の次の行が「颯真は」）は、前と同じく氏名まるごとを候補にする。"""
+    from shin_tokumei.core.detect import Detector
+
+    t = ReplacementTable("事件", [])
+    hits = Detector(t).detect("被告鬼頭\n颯真は、東京に住む。")
+    assert [(key_of(h.text), h.status) for h in hits] == [("鬼頭颯真", CANDIDATE)]
+    # 行の前がすでに「漢字＋かな」の名前の形なら、次の行の頭はつなげない
+    hits = Detector(t).detect("原告　山田　さくら\nこの書面は架空です。")
+    assert [key_of(h.text) for h in hits] == ["山田さくら"]
+
+
+def test_fast_name_followed_by_ate_hides_surname_and_keeps_common_words(tmp_path):
+    """fastで「山田太郎　あて」を氏名として入れても、名を「あて」にしない。ほかの「山田」は隠れ、「あて」「より」は残る。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["原告　山田太郎　あて", "被告あての書面は、本日より送る。",
+                                                "山田は来た。この書面は架空の事件のテスト用です。"], t)
+    s.fast = True
+    s.analyze(job)
+    assert t.find("あて") is None and t.find("より") is None
+    assert all(e.real != "あて" for e in t.entries)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "山田" not in text and "太郎" not in text
+    assert "被告あての書面" in text and "本日より" in text

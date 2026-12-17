@@ -26,9 +26,9 @@ from . import applog
 from .detect import CANDIDATE, FUZZY, PATTERN, TABLE, Detector, DictionaryError, Hit, NormText, NumberKeys, key_of
 from .detect import check_keys as _check_keys, find_leftovers_in_text  # noqa: F401（テストと書き出しで使う）
 from .detect import known_symbols, names_in_filename
-from .paths import ANON_FOLDER_NAME, safe_filename, unique_path
+from .paths import ANON_FOLDER_NAME, safe_filename
 from .pdf_text import PageText, PdfDoc, PdfError, _text_layer_chars, open_pdf, read_pdf
-from .secure_file import atomic_write_bytes
+from .reexport import place_output
 from .symbols import strip_brackets, wrap
 from .table import KIND_FIXED, KIND_MEI, KIND_PERSON, KIND_SEI, ReplacementTable
 
@@ -41,10 +41,26 @@ Rect = tuple[float, float, float, float]
 
 @dataclass
 class Mask:
-    """手でかけたマスク（ページの座標、ポイント）。"""
+    """手でかけたマスク（ページの座標、ポイント）。
+
+    symbol が None なら【マスク】と書く。置換表の記号（氏名A など）を入れれば、その記号を書く（タグ付き）。
+    """
 
     page: int
     rect: Rect
+    symbol: str | None = None
+
+    @property
+    def label(self) -> str:
+        return wrap(self.symbol) if self.symbol else MASK_LABEL
+
+
+BoxKey = tuple[int, int, int, int]  # 自動の箱：(ページ, 始まり, 終わり, 何行目)
+OcrLine = tuple[str, list | None, list]  # 確かめ直しのOCRの1行：(文字, 1文字ずつの四角, 行の4点)。画素の座標
+
+
+class Cancelled(Exception):
+    """利用者が「やめる」を押した。"""
 
 
 @dataclass
@@ -68,6 +84,22 @@ class PdfJob:
     masks: list[Mask] = field(default_factory=list)
     filename_names: list[str] = field(default_factory=list)
     output: Path | None = None
+    output_sha: str | None = None  # 書き出したときの中身の SHA-256（書き出し直しで置き換えてよいか見分ける）
+    box_edits: dict[BoxKey, Rect] = field(default_factory=dict)  # 利用者が動かした・大きさを変えた自動の箱
+    replaced: Path | None = None
+    old_notes: list[str] = field(default_factory=list)
+    # 前の確かめ直しでOCRした結果：ページ → (そのとき隠していた四角, OCRの行)。
+    # 書き出し直しで、前に隠した場所が全部まだ隠れているページは、画像のOCRをやり直さずにこれを使う
+    ocr_checked: dict[int, tuple[list[Rect], list[OcrLine]]] = field(default_factory=dict)
+    # fastモードで「このマスクを外す（ここだけ）」にした自動の箱：(ページ, 始まり, 終わり)。置換表は変えない。
+    # 置換表が変わって見つけ方が変わったら、また隠す（安全なほう）
+    removed_hits: set[tuple[int, int, int]] = field(default_factory=set)
+
+    def kept(self, page: int, hits: list[Hit]) -> list[Hit]:
+        """「ここだけ外す」にしたものを除いた、見つけた語。"""
+        if not self.removed_hits:
+            return hits
+        return [h for h in hits if (page, h.start, h.end) not in self.removed_hits]
 
     def all_hits(self):
         for i in sorted(self.hits):
@@ -97,6 +129,8 @@ class AnonSession:
         self.rejected: set[str] = set()
         self.changed = False  # 置換表を変えたか（保存が要るか）
         self.auto_added: dict[str, tuple[str, str]] = {}  # 番号として自動で入れた語：比べる形 → (語, 種類)
+        # この作業で置換表に入れた語：比べる形 → いっしょに足した行 (記号, 実名, 種類)。人名なら「氏だけ」「名だけ」の行も入る
+        self.added: dict[str, list[tuple[str, str, str]]] = {}
 
     def detector(self, job: PdfJob | None = None) -> Detector:
         extra = [n for n in (job.filename_names if job else []) if key_of(n) not in self.rejected]
@@ -146,6 +180,13 @@ class AnonSession:
         real = clean_real(text)
         if not real or self.find(real) is not None:
             return False
+        before = len(self.table.entries)
+        if not self._add_entry(text, real, kind):
+            return False
+        self.added[key_of(real)] = [(e.symbol, e.real, e.kind) for e in self.table.entries[before:]]
+        return True
+
+    def _add_entry(self, text: str, real: str, kind: str) -> bool:
         if kind in (KIND_PERSON,):
             parts = text.split()
             if len(parts) == 2:
@@ -201,16 +242,57 @@ class AnonSession:
         self.rejected.discard(key_of(text))
         self._add(text, kind)
 
-    def reject(self, text: str) -> None:
-        """候補や番号を×にする（この作業のあいだは出さない）。番号で置換表に入れていたら取り除く。"""
+    def added_here(self, text: str) -> bool:
+        """この作業で置換表に入れた語か（前から置換表にある語ではないか）。"""
+        return key_of(text) in self.added
+
+    def added_row(self, e) -> bool:
+        """この作業で置換表に入れた行か。"""
+        row = (e.symbol, e.real, e.kind)
+        return any(row in rows for rows in self.added.values())
+
+    def reject(self, text: str, include_existing: bool = False) -> list[str]:
+        """候補や番号を×にする（この作業のあいだは出さない）。置換表に入っていたら取り除く。
+
+        取り除くのは、この作業で置換表に入れた行だけ。前から置換表にある行は include_existing=True の
+        ときだけ取り除く（画面で行を見せて聞いてから）。人名なら、その人の「氏だけ」「名だけ」の行も、
+        ほかの人名がその字を使っていなければ取り除く（残すと「山田」「太郎」だけが隠れ続けるため）。
+        いつもの語句は置換表から消さない（この作業のあいだ隠さないだけ）。戻り値：取り除いた行の記号。
+        """
         k = key_of(text)
+        plan = [e for e in self.reject_plan(text) if include_existing or self.added_row(e)]
         self.rejected.add(k)
         self.auto_added.pop(k, None)
-        for i, e in enumerate(list(self.table.entries)):
-            if key_of(e.real) == k and e.kind not in (KIND_FIXED,):
-                self.table.remove_entry(i)
+        self.added.pop(k, None)
+        for e in plan:
+            if e in self.table.entries:
+                self.table.remove_entry(self.table.entries.index(e))
                 self.changed = True
-                break
+        return [e.symbol for e in plan]
+
+    def reject_plan(self, text: str) -> list:
+        """reject で置換表から取り除きうる行（前からある行も含む。取り除く前に画面で知らせるため）。"""
+        main = self.find(text)
+        if main is None or main.kind == KIND_FIXED:
+            return []
+        out = [main]
+        m = re.fullmatch(r"氏([A-Z]+)名([A-Z]+)", main.symbol)
+        if m is None:
+            return out
+        rest = [e for e in self.table.entries if e is not main]
+        for part, letter in (("氏", m.group(1)), ("名", m.group(2))):
+            used = any((pm := re.fullmatch(r"氏([A-Z]+)名([A-Z]+)", e.symbol))
+                       and pm.group(1 if part == "氏" else 2) == letter for e in rest)
+            if used:
+                continue
+            for e in rest:
+                if e.symbol == part + letter and clean_real(e.real) in clean_real(main.real):
+                    out.append(e)
+        return out
+
+    def existing_rows(self, text: str) -> list:
+        """reject_plan のうち、前から置換表にある行（この作業で入れたものではない行）。"""
+        return [e for e in self.reject_plan(text) if not self.added_row(e)]
 
     def fuzzy_same(self, text: str, base: str) -> None:
         """1文字違いを読み違いとして、元の語と同じ記号にする。"""
@@ -226,9 +308,9 @@ class AnonSession:
 
 # --- 箱の位置 ---
 
-def hit_rects(page: PageText, start: int, end: int) -> list[Rect]:
-    """文字の位置 [start, end) を、行ごとの四角にまとめる。"""
-    rows: list[list[float]] = []
+def _hit_rows(page: PageText, start: int, end: int) -> list[tuple[Rect, list[Rect]]]:
+    """文字の位置 [start, end) を行ごとにまとめる：(行の四角, その行の文字の四角)。"""
+    rows: list[tuple[list[float], list[Rect]]] = []
     prev = None
     for ch in page.chars[start:end]:
         if ch.bbox is None:
@@ -241,13 +323,89 @@ def hit_rects(page: PageText, start: int, end: int) -> list[Rect]:
             same_row = abs((y0 + y1) / 2 - (py0 + py1) / 2) < h * 0.6 and x0 > px0 - h * 0.5
             same_col = abs((x0 + x1) / 2 - (px0 + px1) / 2) < max(px1 - px0, x1 - x0, 1.0) * 0.6 and y0 > py0
             if same_row or same_col:
-                r = rows[-1]
+                r, chars = rows[-1]
                 r[0], r[1], r[2], r[3] = min(r[0], x0), min(r[1], y0), max(r[2], x1), max(r[3], y1)
+                chars.append(ch.bbox)
                 prev = ch.bbox
                 continue
-        rows.append([x0, y0, x1, y1])
+        rows.append(([x0, y0, x1, y1], [ch.bbox]))
         prev = ch.bbox
-    return [tuple(r) for r in rows]
+    return [(tuple(r), chars) for r, chars in rows]
+
+
+def hit_rects(page: PageText, start: int, end: int) -> list[Rect]:
+    """文字の位置 [start, end) を、行ごとの四角にまとめる。"""
+    return [r for r, _ in _hit_rows(page, start, end)]
+
+
+HIT_PAD = 0.8  # 自動の箱は文字の四角より少し大きくする
+
+
+@dataclass
+class HitBox:
+    """自動の箱1つ（画面と書き出しで同じものを使う）。"""
+
+    key: BoxKey
+    rect: Rect  # 箱の四角（ページの座標。余白込み）
+    main: bool  # 記号を書く行か
+    moved: bool  # 利用者が動かした・大きさを変えたか
+    uncovered: bool  # 動かした結果、見つけた文字の真ん中が箱から外れているか
+
+
+def hit_boxes(page: PageText, hit: Hit, edits: dict[BoxKey, Rect] | None = None) -> list[HitBox]:
+    """見つけた語を隠す箱。動かした箱はその場所に置き、見つけた文字から外れていないかも見る。"""
+    rows = _hit_rows(page, hit.start, hit.end)
+    if not rows:
+        return []
+    main = max(range(len(rows)), key=lambda k: rows[k][0][2] - rows[k][0][0])
+    out = []
+    for k, (r, chars) in enumerate(rows):
+        key = (page.index, hit.start, hit.end, k)
+        auto = (r[0] - HIT_PAD, r[1] - HIT_PAD, r[2] + HIT_PAD, r[3] + HIT_PAD)
+        edited = (edits or {}).get(key)
+        rect = edited or auto
+        uncovered = edited is not None and not all(_center_in(c, [rect]) for c in chars)
+        out.append(HitBox(key, rect, k == main, edited is not None, uncovered))
+    return out
+
+
+def moved_off_boxes(job: PdfJob, table: ReplacementTable, rejected: set[str]) -> list[int]:
+    """動かした箱のうち、見つけた文字の真ん中が外れているもののページ。書き出す前に知らせる。"""
+    if job.doc is None or not job.box_edits:
+        return []
+    det = Detector(table, rejected, use_fuzzy=False, use_candidates=False)
+    pages = []
+    for p in job.doc.pages:
+        if not any(k[0] == p.index for k in job.box_edits):
+            continue
+        for h in job.kept(p.index, det.detect(p.text)):
+            if h.status == TABLE and any(b.uncovered for b in hit_boxes(p, h, job.box_edits)):
+                pages.append(p.index)
+                break
+    return pages
+
+
+def _still_covered(old: list[Rect], new: list[Rect], step: float = 0.5) -> bool:
+    """前に隠した四角が、全部いまの四角（どれかの中）に入っているか。半ポイントごとの点で確かめる。"""
+    import numpy as np
+
+    for r in old:
+        x0, y0, x1, y1 = r
+        if x1 <= x0 or y1 <= y0:
+            continue
+        xs = np.arange(x0 + step / 2, x1, step)
+        ys = np.arange(y0 + step / 2, y1, step)
+        if not len(xs) or not len(ys):
+            xs, ys = np.array([(x0 + x1) / 2]), np.array([(y0 + y1) / 2])
+        gx, gy = np.meshgrid(xs, ys)
+        inside = np.zeros(gx.shape, dtype=bool)
+        for n in new:
+            inside |= (gx >= n[0]) & (gx <= n[2]) & (gy >= n[1]) & (gy <= n[3])
+            if inside.all():
+                break
+        if not inside.all():
+            return False
+    return True
 
 
 def _center_in(b: Rect, rects: list[Rect]) -> bool:
@@ -255,8 +413,17 @@ def _center_in(b: Rect, rects: list[Rect]) -> bool:
     return any(r[0] <= cx <= r[2] and r[1] <= cy <= r[3] for r in rects)
 
 
-def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect]) -> list[tuple[str, Rect]]:
-    """文字の層に付け直す行：(置換した文字, その行の四角)。"""
+def _mask_at(b: Rect, masks: list[tuple[Rect, str]]) -> str | None:
+    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    for r, label in masks:
+        if r[0] <= cx <= r[2] and r[1] <= cy <= r[3]:
+            return label
+    return None
+
+
+def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect] | list[tuple[Rect, str]]) -> list[tuple[str, Rect]]:
+    """文字の層に付け直す行：(置換した文字, その行の四角)。masks は四角か (四角, 書く文字)。"""
+    masks = [m if isinstance(m[0], tuple) else (m, MASK_LABEL) for m in masks]
     at_start = {h.start: h for h in hits}
     inside = [False] * len(page.chars)
     for h in hits:
@@ -265,7 +432,7 @@ def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect]) -> list[t
     lines: list[tuple[str, Rect]] = []
     buf: list[str] = []
     boxes: list[Rect] = []
-    in_mask = False
+    in_mask: str | bool = False
 
     def flush():
         nonlocal buf, boxes
@@ -286,10 +453,10 @@ def replaced_lines(page: PageText, hits: list[Hit], masks: list[Rect]) -> list[t
             in_mask = False
         elif inside[k]:
             pass
-        elif masks and _center_in(ch.bbox, masks):
-            if not in_mask:
-                buf.append(MASK_LABEL)
-            in_mask = True
+        elif masks and (label := _mask_at(ch.bbox, masks)) is not None:
+            if in_mask != label:
+                buf.append(label)
+            in_mask = label
             boxes.append(ch.bbox)
             continue
         else:
@@ -363,6 +530,9 @@ class ExportResult:
     output: Path | None
     leftovers: list[Leftover]
     filename_warnings: list[str] = field(default_factory=list)
+    replaced: Path | None = None  # 前に書き出したファイルを、新しいものに置き換えたとき
+    old_notes: list[str] = field(default_factory=list)  # 前に書き出したファイルを残したとき
+    unchecked: bool = False  # 確かめ直しをせずに書き出した（fastモードの書き出し直し）
 
 
 def output_name(stem: str, table: ReplacementTable, extra_names: list[str] = ()) -> str:
@@ -417,8 +587,11 @@ def default_output_dir(src: Path) -> Path:
 
 
 def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int = EXPORT_DPI,
-              progress: Callable[[int, int], None] | None = None):
-    """匿名化したPDFを作る（まだ保存しない）。戻り値：(PDFのバイト列, ページごとの画像)。"""
+              progress: Callable[[int, int], None] | None = None, covered: dict[int, list[Rect]] | None = None):
+    """匿名化したPDFを作る（まだ保存しない）。戻り値：(PDFのバイト列, ページごとの画像)。
+
+    covered を渡すと、ページごとに白い箱で隠した四角（ページの座標）を入れる。
+    """
     import pymupdf
     from PIL import Image
 
@@ -434,8 +607,8 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
         for p in job.doc.pages:
             if progress:
                 progress(p.index, n)
-            hits = [h for h in det.detect(p.text) if h.status == TABLE]
-            masks = [m.rect for m in job.masks if m.page == p.index]
+            hits = job.kept(p.index, [h for h in det.detect(p.text) if h.status == TABLE])
+            masks = [(m.rect, m.label) for m in job.masks if m.page == p.index]
             img = Image.fromarray(render(src[p.index], dpi))
             W, H = img.size
 
@@ -443,15 +616,16 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
                 return (max(0, int((r[0] - pad) * scale)), max(0, int((r[1] - pad) * scale)),
                         min(W - 1, int((r[2] + pad) * scale + 0.999)), min(H - 1, int((r[3] + pad) * scale + 0.999)))
 
+            drawn: list[Rect] = []
             for h in hits:
-                rects = hit_rects(p, h.start, h.end)
-                if not rects:
-                    continue
-                main = max(range(len(rects)), key=lambda k: rects[k][2] - rects[k][0])
-                for k, r in enumerate(rects):
-                    draw_box(img, px(r), wrap(h.symbol) if k == main else None)
-            for r in masks:
-                draw_box(img, px(r, 0), MASK_LABEL)
+                for b in hit_boxes(p, h, job.box_edits):
+                    draw_box(img, px(b.rect, 0), wrap(h.symbol) if b.main else None)
+                    drawn.append(b.rect)
+            for r, label in masks:
+                draw_box(img, px(r, 0), label)
+                drawn.append(r)
+            if covered is not None:
+                covered[p.index] = drawn
             images.append(img)
 
             page = out.new_page(width=p.width, height=p.height)
@@ -480,8 +654,16 @@ def build_pdf(job: PdfJob, table: ReplacementTable, rejected: set[str], dpi: int
 
 
 def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], ocr_engine,
-            dpi: int = EXPORT_DPI) -> list[Leftover]:
-    """書き出す前の確かめ直し：付け直した文字の層と、画像（OCR）の両方を見る。"""
+            dpi: int = EXPORT_DPI, progress: Callable[[int, int], None] | None = None,
+            covered: dict[int, list[Rect]] | None = None,
+            checked: dict[int, tuple[list[Rect], list[OcrLine]]] | None = None) -> list[Leftover]:
+    """書き出す前の確かめ直し：付け直した文字の層と、画像（OCR）の両方を見る。
+
+    covered（いま隠した四角）と checked（前にOCRした結果）を渡すと、書き出し直しを速くする：
+    前に隠した場所が全部まだ隠れているページは、画像が前と同じか白い箱が増えただけなので、前のOCRの行を
+    いまの置換表で調べ直す（置換表に足した語も見る）。見つかった語が、いまの箱で全部隠れていれば残りとみない。
+    隠れていない語が1つでもあれば、そのページはOCRをやり直して確かめる。checked はOCRし直したページで新しくなる。
+    """
     import numpy as np
     import pymupdf
 
@@ -509,24 +691,50 @@ def recheck(data: bytes, images, table: ReplacementTable, rejected: set[str], oc
         doc.close()
     if ocr_engine is not None:
         s = 72.0 / dpi
-        for i, img in enumerate(images):
-            for line in ocr_engine.recognize(np.asarray(img.convert("RGB"))):
-                for word, a, b in find_leftovers_in_text(line.text, keys, rejected, symbols):
-                    boxes = line.char_boxes or []
+
+        def found_in(lines: list[OcrLine], i: int) -> list[tuple[Leftover, list[Rect]]]:
+            out = []
+            for text, char_boxes, poly in lines:
+                for word, a, b in find_leftovers_in_text(text, keys, rejected, symbols):
+                    boxes = char_boxes or []
                     sel = [boxes[k] for k in range(a, min(b, len(boxes)))]
+                    exact = len(sel) == b - a
                     if not sel:
-                        xs = [q[0] for q in line.poly]
-                        ys = [q[1] for q in line.poly]
+                        xs = [q[0] for q in poly]
+                        ys = [q[1] for q in poly]
                         sel = [(min(xs), min(ys), max(xs), max(ys))]
-                    r = (min(q[0] for q in sel) * s, min(q[1] for q in sel) * s,
-                         max(q[2] for q in sel) * s, max(q[3] for q in sel) * s)
-                    left.append(Leftover("画像", i, r, word))
+                    pts = [(q[0] * s, q[1] * s, q[2] * s, q[3] * s) for q in sel]
+                    r = (min(q[0] for q in pts), min(q[1] for q in pts), max(q[2] for q in pts), max(q[3] for q in pts))
+                    out.append((Leftover("画像", i, r, word), pts if exact else []))
+            return out
+
+        for i, img in enumerate(images):
+            if progress:
+                progress(i, len(images))
+            now = (covered or {}).get(i)
+            before = (checked or {}).get(i)
+            if now is not None and before is not None and _still_covered(before[0], now):
+                # 前と同じ画像に白い箱が増えただけ：前のOCRの行を、いまの置換表で調べ直す
+                found = found_in(before[1], i)
+                if all(chars and all(_center_in(c, now) for c in chars) for _, chars in found):
+                    continue
+            lines = [(ln.text, list(ln.char_boxes) if ln.char_boxes else None, [tuple(q) for q in ln.poly])
+                     for ln in ocr_engine.recognize(np.asarray(img.convert("RGB")))]
+            left.extend(lf for lf, _ in found_in(lines, i))
+            if checked is not None and now is not None:
+                checked[i] = (list(now), lines)
     return left
 
 
 def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, rejected: set[str] = frozenset(),
-           progress: Callable[[str, int, int], None] | None = None, dpi: int = EXPORT_DPI) -> ExportResult:
-    """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。"""
+           progress: Callable[[str, int, int], None] | None = None, dpi: int = EXPORT_DPI,
+           check: bool = True) -> ExportResult:
+    """書き出す。確かめ直しで語が残っていれば保存せず、残っている場所を返す。
+
+    check=False は、fastモードで一度書き出したPDFを、目で確かめて直してから書き出し直すとき
+    （Opuさんの判断：最初の確かめ直しのあとは人の目と手で直しているので、そのままPDFにする）。
+    文字の層・画像（OCR）・ファイル名の確かめ直しをしない。隠す場所の焼き込みと文字の層の置き換えは同じ。
+    """
     if job.doc is None:
         raise PdfError(job.error or "PDFを読めていません。")
     out_dir = Path(out_dir)
@@ -535,25 +743,29 @@ def export(job: PdfJob, table: ReplacementTable, out_dir: Path, ocr_engine, reje
         applog.stage("pdf_export_blocked")
         return ExportResult(None, pending)
     applog.stage("pdf_export_build")
+    covered: dict[int, list[Rect]] = {}
     data, images = build_pdf(job, table, set(rejected), dpi,
-                             (lambda i, n: progress("作っています", i, n)) if progress else None)
-    applog.stage("pdf_export_recheck")
-    if progress:
-        progress("確かめ直しています", 0, 1)
-    left = recheck(data, images, table, set(rejected), ocr_engine, dpi)
+                             (lambda i, n: progress("作っています", i, n)) if progress else None, covered)
     name = output_name(job.path.stem, table, job.filename_names)
-    warn = filename_leftovers(name, table, [n for n in job.filename_names if key_of(n) not in rejected])
-    for w in warn:
-        left.append(Leftover("ファイル名", None, None, w))
+    left: list[Leftover] = []
+    if check:
+        applog.stage("pdf_export_recheck")
+        left = recheck(data, images, table, set(rejected), ocr_engine, dpi,
+                       (lambda i, n: progress("確かめ直しています", i, n)) if progress else None,
+                       covered, job.ocr_checked)
+        warn = filename_leftovers(name, table, [n for n in job.filename_names if key_of(n) not in rejected])
+        for w in warn:
+            left.append(Leftover("ファイル名", None, None, w))
+    else:
+        applog.stage("pdf_export_unchecked")
     if left:
         applog.stage("pdf_export_blocked")
         return ExportResult(None, left)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = unique_path(out_dir / f"{name}.pdf")
-    atomic_write_bytes(path, data)
-    job.output = path
+    placed = place_output(data, out_dir / f"{name}.pdf", job.output, job.output_sha, "pdf_export_remove_old")
+    job.output, job.output_sha = placed.path, placed.sha
+    job.replaced, job.old_notes = placed.replaced, placed.old_notes
     applog.stage("pdf_export_done")
-    return ExportResult(path, [])
+    return ExportResult(placed.path, [], replaced=placed.replaced, old_notes=placed.old_notes, unchecked=not check)
 
 
 def unresolved_fuzzy(job: PdfJob, table: ReplacementTable, rejected: set[str]) -> list[Leftover]:
@@ -588,10 +800,15 @@ def describe_block(leftovers: list[Leftover]) -> str:
 
 
 def masks_for_leftovers(job: PdfJob, leftovers: list[Leftover]) -> int:
-    """残っていた場所を手のマスクとして足す。足した数を返す。"""
+    """残っていた場所を手のマスクとして足す。足した数を返す。
+
+    箱を足したページは、次の確かめ直しで前のOCRを使い回さずに読み直す（残っていた文字の場所はOCRの見立てなので、
+    箱からはみ出して見えているかもしれないため）。
+    """
     n = 0
     for lo in leftovers:
         if lo.page is not None and lo.rect is not None:
             job.masks.append(Mask(lo.page, lo.rect))
+            job.ocr_checked.pop(lo.page, None)
             n += 1
     return n

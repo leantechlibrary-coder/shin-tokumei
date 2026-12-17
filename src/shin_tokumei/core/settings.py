@@ -1,6 +1,7 @@
 """アプリの設定。
 
-- settings.json: 置換表の保存先、最近使った置換表、クリップボードを消すまでの秒数など。
+- settings.json: 置換表の保存先、匿名化したPDF・Word/Excel/その他の書き出し先、最近使った置換表、
+  クリップボードを消すまでの秒数など。書き出し先が空なら、元のファイルと同じフォルダの「匿名化済み」に書き出す。
   実名は入れない（「最近使った」は置換表のファイル名と日時だけ）。
 - いつもの語句: 自分の名前など実名が入るので、置換表と同じく暗号化して別ファイルに置く。
 """
@@ -28,7 +29,8 @@ class Settings:
     table_folder: str | None = None
     recent: dict[str, str] = field(default_factory=dict)  # 置換表のファイル名 → 最後に使った日時
     clipboard_clear_seconds: int = DEFAULT_CLIPBOARD_SECONDS
-    last_output_dir: str | None = None
+    pdf_output_dir: str | None = None  # 匿名化したPDFの書き出し先（None なら元のファイルの隣の「匿名化済み」）
+    office_output_dir: str | None = None  # Word・Excel・その他の書き出し先（同上）
 
     def mark_used(self, table_path: Path) -> None:
         self.recent[Path(table_path).name] = datetime.now().isoformat(timespec="seconds")
@@ -66,8 +68,11 @@ class SettingsStore:
         sec = d.get("clipboard_clear_seconds")
         if isinstance(sec, int) and 5 <= sec <= 3600:
             s.clipboard_clear_seconds = sec
-        if isinstance(d.get("last_output_dir"), str):
-            s.last_output_dir = d["last_output_dir"]
+        old = d.get("last_output_dir")  # 前の版はPDFとWord・Excelで同じ書き出し先だった
+        for key in ("pdf_output_dir", "office_output_dir"):
+            v = d.get(key, old)
+            if isinstance(v, str) and v:
+                setattr(s, key, v)
         return s
 
     def save(self, s: Settings) -> None:
@@ -76,7 +81,8 @@ class SettingsStore:
             "table_folder": s.table_folder,
             "recent": s.recent,
             "clipboard_clear_seconds": s.clipboard_clear_seconds,
-            "last_output_dir": s.last_output_dir,
+            "pdf_output_dir": s.pdf_output_dir,
+            "office_output_dir": s.office_output_dir,
         }
         secure_file.atomic_write_bytes(
             self.settings_path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")

@@ -16,13 +16,20 @@ def main(argv: list[str] | None = None) -> int:
 
     offline.enforce()  # 何より先に、ネットへの接続を止める
 
+    args = list(sys.argv if argv is None else argv)
+    if "--self-check" in args:  # ビルドの確かめ（画面は出さない）
+        from .selfcheck import run
+
+        i = args.index("--self-check")
+        return run(args[i + 1] if i + 1 < len(args) else None)
+
     from PyQt6.QtWidgets import QApplication
 
     from .ui import messages
     from .ui.first_run import FirstRunDialog
     from .ui.main_window import MainWindow
 
-    app = QApplication(argv if argv is not None else sys.argv)
+    app = QApplication(args)
     app.setApplicationName("シンtokumei")
 
     try:

@@ -1,0 +1,72 @@
+name: build
+
+# Windowsで試しのビルド（展開して動くZIP）を作り、下書きのReleaseにだけ置く。
+# 下書きは書き込みの権限がある人にしか見えない。Actionsの成果物（artifact）には置かない（公開リポジトリでは誰でも取れるため）。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, claude/project-thread-mjjk1c]
+
+permissions:
+  contents: write  # 下書きのReleaseを作るため
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 部品を入れる（ハッシュで確かめる）
+        run: python -m pip install --require-hashes -r requirements.txt -r requirements-build.txt
+      - name: OCRのモデルを用意する（版とハッシュは固定）
+        uses: actions/cache@v4
+        with:
+          path: models/onnx
+          key: ocr-models-${{ hashFiles('src/shin_tokumei/core/ocr_engine.py') }}
+      - name: OCRのモデルを取ってくる（キャッシュにないときだけ）
+        run: python scripts/fetch_models.py
+      - name: ビルド（PyInstaller、onedir）
+        run: python -m PyInstaller --noconfirm --clean packaging/shin-tokumei.spec
+      - name: ビルドしたアプリで確かめる（Qt・部品・人名の辞書・DPAPI・OCRとPDFの匿名化）
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP "selfcheck.txt"
+          $p = Start-Process -FilePath "dist\ShinTokumei\ShinTokumei.exe" -ArgumentList "--self-check", "`"$report`"" -Wait -PassThru
+          Get-Content $report -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw "self-check failed ($($p.ExitCode))" }
+      - name: ZIPにする
+        id: zip
+        shell: pwsh
+        run: |
+          $short = "${{ github.sha }}".Substring(0, 7)
+          $version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $zip = "ShinTokumei-$version-$short-win64.zip"
+          7z a -tzip $zip .\dist\ShinTokumei | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "zip failed" }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+          "short=$short" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: 下書きのReleaseに置く（同じブランチの前の下書きは置き換える）
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          $safe = $env:BRANCH -replace '[^A-Za-z0-9._-]', '-'
+          $tag = "trial-$safe"
+          $old = gh api "repos/${{ github.repository }}/releases?per_page=100" | ConvertFrom-Json |
+            Where-Object { $_.draft -and $_.tag_name -eq $tag }
+          foreach ($r in $old) { gh api -X DELETE "repos/${{ github.repository }}/releases/$($r.id)" }
+          $title = "シンtokumei 試しのビルド ${{ steps.zip.outputs.version }} ($env:BRANCH ${{ steps.zip.outputs.short }})"
+          $notes = "Windows 64ビット用。ZIPを展開して ShinTokumei.exe を起動します（中の README.txt を参照）。`n`nSHA-256: ${{ steps.zip.outputs.hash }}"
+          gh release create $tag "${{ steps.zip.outputs.zip }}" --draft --target "${{ github.sha }}" --title $title --notes $notes

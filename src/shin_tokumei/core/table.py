@@ -6,7 +6,9 @@
     山田太郎 → 氏A名A（あわせて 山田 → 氏A、太郎 → 名A も入る）
     山田花子 → 氏A名B（名B として 花子 が入る）
     分けられない名前 → 氏名A
-連番は種類ごとに、今ある記号のうち一番大きいものの次を使う（Zの次はAA）。
+連番は種類ごとに、今ある記号と前に使って消した記号のうち一番大きいものの次を使う（Zの次はAA）。
+消した行の記号は覚えておき、別の語に使い回さない（前に作ったAIの文章を戻すときに取り違えないため）。
+人名の氏・名・氏名は、互いにまだ使っていない文字を使う（【氏名C】と【氏C名A】を並べない）。
 """
 
 from __future__ import annotations
@@ -70,6 +72,13 @@ class Entry:
         return cls(symbol, real, kind)
 
 
+def _symbol_list(raw) -> list[str]:
+    """保存した「前に使って消した記号」。前の版の置換表にはないので、なければ空にする。"""
+    if not isinstance(raw, list):
+        return []
+    return [x for x in raw if isinstance(x, str) and sym.is_valid_symbol(x)]
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -80,6 +89,7 @@ class ReplacementTable:
     entries: list[Entry] = field(default_factory=list)
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
+    retired: list[str] = field(default_factory=list)  # 前に使って消した記号（使い回さない）
 
     # ---- 読む ---------------------------------------------------------
 
@@ -124,27 +134,35 @@ class ReplacementTable:
 
     def _max_number(self, pick) -> int:
         best = 0
-        for e in self.entries:
-            letters = pick(e.symbol)
+        for symbol in [e.symbol for e in self.entries] + self.retired:
+            letters = pick(symbol)
             if letters:
                 best = max(best, sym.number_for(letters))
         return best
 
-    def _next_sei(self) -> str:
-        def pick(s):
-            p = sym.parse_person(s)
-            return p[0] if p else None
+    def _sei_max(self) -> int:
+        return self._max_number(lambda s: (sym.parse_person(s) or (None, None))[0])
 
-        return sym.letters_for(self._max_number(pick) + 1)
+    def _mei_max(self) -> int:
+        return self._max_number(lambda s: (sym.parse_person(s) or (None, None))[1])
+
+    def _whole_max(self) -> int:
+        return self._max_number(lambda s: sym.parse_labeled(s, LABELS[KIND_PERSON]))
+
+    # 人名の連番は、氏・名・氏名（分けられない名前）で同じ文字を使わない。
+    # 【氏名C】と【氏C名A】が並ぶと別の人なのに同じCに見えて取り違えやすいため。
+    def _next_sei(self) -> str:
+        return sym.letters_for(max(self._sei_max(), self._whole_max()) + 1)
 
     def _next_mei(self) -> str:
-        def pick(s):
-            p = sym.parse_person(s)
-            return p[1] if p else None
+        return sym.letters_for(max(self._mei_max(), self._whole_max()) + 1)
 
-        return sym.letters_for(self._max_number(pick) + 1)
+    def _next_whole(self) -> str:
+        return sym.letters_for(max(self._sei_max(), self._mei_max(), self._whole_max()) + 1)
 
     def _next_labeled(self, label: str) -> str:
+        if label == LABELS[KIND_PERSON]:
+            return self._next_whole()
         return sym.letters_for(self._max_number(lambda s: sym.parse_labeled(s, label)) + 1)
 
     def _letters_of_part(self, real: str, kind: str) -> str | None:
@@ -265,8 +283,10 @@ class ReplacementTable:
         if kind is not None and kind not in KINDS:
             raise TableError(f"知らない種類です: {kind}")
         self._check_symbol(symbol if symbol is not None else e.symbol, kind if kind is not None else e.kind, exclude=e)
-        if symbol is not None:
+        if symbol is not None and symbol != e.symbol:
+            old_symbol = e.symbol
             e.symbol = symbol
+            self._retire(old_symbol)
         if real is not None:
             e.real = real
         if kind is not None:
@@ -276,8 +296,14 @@ class ReplacementTable:
 
     def remove_entry(self, index: int) -> Entry:
         e = self.entries.pop(index)
+        self._retire(e.symbol)
         self.touch()
         return e
+
+    def _retire(self, symbol: str) -> None:
+        """もうどの行も使っていない記号を覚える（あとで別の語に使い回さない）。"""
+        if not self.same_symbol(symbol) and symbol not in self.retired:
+            self.retired.append(symbol)
 
     def touch(self) -> None:
         self.updated_at = _now()
@@ -310,6 +336,7 @@ class ReplacementTable:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "entries": [e.to_dict() for e in self.entries],
+            "retired": list(self.retired),
         }
 
     @classmethod
@@ -324,5 +351,6 @@ class ReplacementTable:
             entries=[Entry.from_dict(x) for x in raw],
             created_at=str(d.get("created_at", _now())),
             updated_at=str(d.get("updated_at", _now())),
+            retired=_symbol_list(d.get("retired")),
         )
         return t

@@ -30,8 +30,10 @@ def test_unsplittable_name_gets_shimei(splitter):
     t = ReplacementTable("x")
     assert t.add_person("アンドレ", splitter).symbol == "氏名A"
     assert t.add_person("ジャイアント", splitter).symbol == "氏名B"
-    # 人名の連番とは別に数える
-    assert t.add_person("山田 太郎", splitter).symbol == "氏A名A"
+    # 氏・名・氏名で同じ文字を使わない（【氏名A】と【氏A名A】を並べない）
+    assert t.add_person("山田 太郎", splitter).symbol == "氏C名C"
+    assert t.add_person("山田 花子", splitter).symbol == "氏C名D"
+    assert t.add_person("ボブ", splitter).symbol == "氏名E"
 
 
 def test_existing_person_returns_same_entry(splitter):
@@ -56,6 +58,30 @@ def test_letters_continue_after_delete():
     t.add_entry("乙社", "会社")
     t.remove_entry(0)
     assert t.add_entry("丙社", "会社").symbol == "会社C"
+
+
+def test_removed_person_letters_are_not_reused(splitter):
+    """消した人名の記号の字は、次の人に使い回さない（前に作ったAIの文章を戻すときに取り違えるため）。"""
+    t = ReplacementTable("x")
+    t.add_person("山田 太郎", splitter)  # 氏A名A
+    hanako = t.add_person("佐藤 花子", splitter)
+    assert hanako.symbol == "氏B名B"
+    for real in ("佐藤 花子", "佐藤", "花子"):
+        t.remove_entry(t.entries.index(t.find(real)))
+    assert t.add_person("高橋 三郎", splitter).symbol == "氏C名C"
+    assert t.add_entry("鈴木", "氏").symbol == "氏D"
+    # 保存して読み直しても覚えている（前の版の置換表は retired がなくても読める）
+    t2 = ReplacementTable.from_dict(t.to_dict())
+    assert "氏B名B" in t2.retired
+    assert t2.add_person("田中 一郎", splitter).symbol == "氏E名D"
+    old = t.to_dict()
+    del old["retired"]
+    assert ReplacementTable.from_dict(old).retired == []
+    # 記号を書き換えたときの前の記号も使い回さない
+    t3 = ReplacementTable("y")
+    t3.add_entry("甲社", "会社")
+    t3.update_entry(0, symbol="会社Q")
+    assert t3.add_entry("乙社", "会社").symbol == "会社R"
 
 
 def test_kinds_have_their_own_counters():
