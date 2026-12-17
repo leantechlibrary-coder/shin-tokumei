@@ -741,3 +741,19 @@ def test_fast_name_with_trailing_to_then_other_particle_stays_one_person(tmp_pat
     text = _out_text(res)
     assert "田中" not in text and "ゆき" not in text and "鈴木" not in text and "かのん" not in text
     assert "も来た" in text and "の代理人" in text
+
+
+def test_fast_other_name_one_kana_longer_than_a_row_is_hidden_whole(tmp_path):
+    """置換表に「田中ゆき」があっても、別の人の「田中ゆきね」は「ね」を見えたままにしない（助詞でない字のとき）。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["原告田中ゆきとは、架空の人物です。", "田中ゆきねにも聞いた。"], t)
+    s.fast = True
+    s.analyze(job)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "田中" not in text and "ゆき" not in text
+    assert "】にも聞いた" in text and "】ねにも" not in text

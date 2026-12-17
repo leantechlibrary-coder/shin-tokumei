@@ -250,6 +250,9 @@ def test_table_name_plus_particle_is_not_a_one_char_variant_of_a_longer_row():
     t.add_variant("田中ゆき", "田中ゆきと")
     hits = Detector(t).detect("田中ゆきも来た。")
     assert [(key_of(h.text), h.status) for h in hits] == [("田中ゆき", TABLE)]
+    # 付いた字が助詞でなければ、別の名前かもしれないので今まで通り1文字違い（「ね」を見えたままにしない）
+    hits = Detector(t).detect("田中ゆきね様")
+    assert [(key_of(h.text), h.status) for h in hits] == [("田中ゆきね", FUZZY)]
     # 置換表に短い形がなければ、今まで通り1文字違いとして拾う
     t2 = ReplacementTable("事件", [])
     t2.add_person("田中ゆきと", parts=("田中", "ゆきと"))

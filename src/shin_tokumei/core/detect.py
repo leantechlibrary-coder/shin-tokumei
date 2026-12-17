@@ -466,6 +466,8 @@ _NOT_NAME_WORD_POS = {"連体詞", "接続詞", "助詞", "助動詞", "副詞",
 _NO_THEN_NOUN = ("代理人", "ほか", "外", "等", "及び", "並びに")
 # 名の頭の字が助詞と同じとき、その後ろがこの品詞の1語なら名前でない（山田はなお・山田はまだ）
 _PARTICLE_CHARS = "はがのをにへともや"
+# 置換表の語の前後に付いても1文字違いとみない助詞（田中ゆき＋も）。ほかの字（田中ゆき＋ね）は別の名前かもしれない
+_PARTICLE_CHAR_SET = frozenset("はがのをにへともやで")
 _WORD_AFTER_PARTICLE_POS = {"副詞", "接続詞", "連体詞", "代名詞"}
 # 名の頭の助詞と同じ字のあとから、範囲の外まで続く語がこの品詞なら、頭の字は助詞（山田は＋すでに・みとめる）
 _NOUN_AFTER_PARTICLE = {"いま", "きょう", "あす", "あした", "きのう", "のち", "ここ", "そこ", "あそこ", "どこ", "みな",
@@ -596,10 +598,6 @@ def name_without_end_particle(real: str) -> tuple[str, str] | None:
     if not m:
         return None
     return real.strip()[:-1], m.group(1)
-
-
-def _is_hira(c: str) -> bool:
-    return "ぁ" <= c <= "ゖ"
 
 
 def _reads_as_particle(kana: str, after: str, tok) -> bool:
@@ -762,7 +760,8 @@ class Detector:
                     w = cs[i:j]
                     if "【" in w or "】" in w or w in table_keys or w in self.rejected:
                         continue
-                    if (_is_hira(w[-1]) and w[:-1] in table_keys) or (_is_hira(w[0]) and w[1:] in table_keys):
+                    if (w[-1] in _PARTICLE_CHAR_SET and w[:-1] in table_keys) \
+                            or (w[0] in _PARTICLE_CHAR_SET and w[1:] in table_keys):
                         continue  # 「田中ゆきも」は置換表の「田中ゆき」＋助詞。「田中ゆきと」の1文字違いの別人にしない
                     if _within_symbol(cs, i, j, symbols):
                         continue
