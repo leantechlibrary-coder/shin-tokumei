@@ -436,8 +436,10 @@ _KANJI_NAME = r"[一-鿿々〆ヶ]"
 _HIRA = r"[ぁ-ゖ]"
 _KATA = r"[ァ-ヶー]"
 # 名前の形：漢字だけ・カタカナだけ・漢字の氏＋かなの名（田中ゆき・田中ユキ）
-_NAME_SHAPE = (_KANJI_NAME + r"{2,6}|" + _KATA + r"{2,12}|"
-               + _KANJI_NAME + r"{1,4}" + _HIRA + r"{2,4}|" + _KANJI_NAME + r"{1,4}" + _KATA + r"{2,6}")
+# 「漢字＋ひらがな」を先に試す。漢字だけを先にすると、名の頭が助詞と同じ字（のぞみ・はるか・ともこ）のとき
+# 「田中」の後ろの「の」「は」で区切りと見て止まってしまう
+_NAME_SHAPE = (_KANJI_NAME + r"{1,4}" + _HIRA + r"{2,4}|" + _KANJI_NAME + r"{2,6}|" + _KATA + r"{2,12}|"
+               + _KANJI_NAME + r"{1,4}" + _KATA + r"{2,6}")
 # 名前の後ろ。行の終わり（\n）も区切りにする（詰めた文字列に行の区切りだけ残して探す）
 _AFTER_NAME = (r"(?=[はがのをにへともや、。,.()（）「」『』\[\]【】\n]|さん|様|氏|君|及び|並びに|ら|外|ほか|等"
                r"|代理人|$)")
@@ -452,10 +454,22 @@ _KANA_STOP = {"として", "について", "など", "から", "まで", "より
               "あり", "とおり", "まま", "のみ", "だけ", "ごと", "たち", "ども", "さま", "どの",
               "あて", "あてに", "あての", "あてで", "あたり", "ほど", "くらい", "ぐらい", "ずつ", "まえ", "あと",
               "ころ", "ごろ", "うち", "なか", "ほう", "かた", "がた", "どうし", "いわく", "さんへ", "へと", "にて",
-              "らと", "らの", "らは", "らが", "などと"}
+              "らと", "らの", "らは", "らが", "などと", "である", "であり", "であって", "であった", "でない", "ではない",
+              "でなく", "ならば", "なので", "なのに", "において", "によれば", "による", "に対し"}
 # 名前の後ろに付いて名前に入ってしまう漢字（「山田太郎宛」の宛）
 _NAME_TAIL_KANJI = ("宛", "殿", "方")
-_KANA_NAME_POS = {"名詞", "形状詞"}  # かなの名として認める品詞（動詞・助動詞・助詞などは名でない）
+# かなの名の後ろに付いて外す助詞（「の」「と」は名前の一部のことが多いので入れない）
+_NAME_END_PARTICLE = "はがをにへもやで"
+# 助詞を外した残りがこの品詞の1語なら、助詞ではなく名前の一部とみる（「この＋は」→ このは）
+_NOT_NAME_WORD_POS = {"連体詞", "接続詞", "助詞", "助動詞", "副詞", "感動詞"}
+# 名の後ろの「の」に続いて、「の」が助詞だと分かる語（さくらの代理人・さくらのほか）
+_NO_THEN_NOUN = ("代理人", "ほか", "外", "等", "及び", "並びに")
+# 名の頭の字が助詞と同じとき、その後ろがこの品詞の1語なら名前でない（山田はなお・山田はまだ）
+_PARTICLE_CHARS = "はがのをにへともや"
+_WORD_AFTER_PARTICLE_POS = {"副詞", "接続詞", "連体詞", "代名詞"}
+# 名前でない動詞の形（「答弁　します」「本人　あります」）
+_LIGHT_VERBS = {"為る", "居る", "有る", "おる", "言う", "成る", "致す", "出来る", "行う"}
+_VERB_ENDINGS = {"ます", "た", "れる", "られる", "せる", "させる", "ない", "たい", "ぬ", "ず"}
 _NAME_STOP = {
     "会社", "本人", "自身", "代理人", "代理", "弁護士", "訴訟", "両名", "本件", "同人", "各位", "補助", "参加",
     "主張", "側", "代表", "代表者", "取締役", "社長", "全員", "皆", "お客", "患者", "担当", "担当者", "依頼者",
@@ -508,18 +522,23 @@ def _spaced_kana_name(nt: NormText, a: int, b: int, tok) -> bool:
     m = RE_KANJI_THEN_KANA.match(w)
     if not m or w[m.end():] in _KANA_STOP or w[:m.end()] in _NAME_STOP:
         return False
-    if any(t.part_of_speech()[0] not in _KANA_NAME_POS and not t.is_oov() for t in tok.tokenize(w[m.end():])):
+    if not _kana_is_name(w[m.end():], tok):
         return False
     k = a + m.end()
     return any(c.isspace() for c in nt.norm[nt.c2n[k - 1] + 1:nt.c2n[k]])
 
 
-def _trim_name(cs: str, a: int, b: int, tok) -> tuple[int, int]:
+def _trim_name(cs: str, a: int, b: int, tok, breaks=frozenset()) -> tuple[int, int]:
     """推定した名前の範囲から、名前でない後ろの部分を外す。
 
-    「漢字の氏（名）＋かな」の形は、かなの部分を必ず確かめる。後ろの助詞・助動詞（「さくらは」の「は」）は外し、
-    残りが名前でない語（「あて」「より」「まで」など、名詞・形状詞以外）なら、かなの部分をまるごと外して漢字の
-    部分だけにする（「山田太郎　あて」→ 山田太郎）。漢字だけの形は、後ろの「宛」「殿」などを外す。
+    「漢字の氏（名）＋かな」の形は、かなの部分を必ず確かめる。かなの名は辞書で分けると「この＋は」「か＋のん」の
+    ように崩れるので、名詞かどうかでは決めず、名前でない形だけを外す（迷ったら長いほうを残して隠す）。
+    1) 最後の1字が助詞（は・が・を・に…）なら外す。ただし残りが「この」のような1語の連体詞などなら外さない
+       （このは）。「の」「と」は名前の一部のことが多いので外さない（ひなの・ゆきと）。ただし同じ行で後ろに
+       「代理人」「ほか」などが続く「の」は外す（さくらの代理人）。
+    2) 残りが名前でない形（_kana_is_name）なら、かなの部分をまるごと外して漢字の部分だけにする
+       （「山田太郎　あて」→ 山田太郎）。
+    漢字だけの形は、後ろの「宛」「殿」などを外す。breaks は行の頭の位置（cs の中）。
     """
     w = cs[a:b]
     m = RE_KANJI_THEN_KANA.match(w)
@@ -529,14 +548,67 @@ def _trim_name(cs: str, a: int, b: int, tok) -> tuple[int, int]:
             b -= 1
         return a, b
     k = m.end()
-    toks = list(tok.tokenize(w[k:]))
-    while toks and toks[-1].part_of_speech()[0] in ("助詞", "助動詞"):
-        toks.pop()
-    kana = "".join(t.surface() for t in toks)
-    if (len(kana) < 2 or kana in _KANA_STOP or not w[k:].startswith(kana)
-            or any(t.part_of_speech()[0] not in _KANA_NAME_POS and not t.is_oov() for t in toks)):
+    kana = w[k:]
+    if len(kana) >= 3 and kana[-1] in _NAME_END_PARTICLE:
+        rest = list(tok.tokenize(kana[:-1]))
+        if not (len(rest) == 1 and rest[0].part_of_speech()[0] in _NOT_NAME_WORD_POS):
+            kana = kana[:-1]
+    elif len(kana) >= 3 and kana[-1] == "の" and b not in breaks and cs.startswith(_NO_THEN_NOUN, b):
+        kana = kana[:-1]
+    if not _kana_is_name(kana, tok):
         return _trim_name(cs, a, a + k, tok)  # かなは名前でない：漢字の部分だけ
     return a, a + k + len(kana)
+
+
+def _kana_is_name(kana: str, tok) -> bool:
+    """漢字の氏の後ろのかなが、名前でありうるか。
+
+    名前とみないもの：「あて」「より」などの語、助詞・助動詞などで始まる形（とは・である・がいう）、助詞・助動詞だけの
+    形、助詞の後ろに1語の副詞・接続詞などが続く形（はなお・はまだ）。それ以外は、辞書で名詞にならなくても名前と
+    みる（かのん・このは・はるの）。
+    """
+    if len(kana) < 2 or kana in _KANA_STOP:
+        return False
+    toks = list(tok.tokenize(kana))
+    if (not toks or _starts_not_name(toks[0]) or all(_is_function_word(t) for t in toks)
+            or _is_verb_phrase(toks)):
+        return False
+    if kana[0] in _PARTICLE_CHARS:
+        after = list(tok.tokenize(kana[1:]))
+        if len(after) == 1 and after[0].part_of_speech()[0] in _WORD_AFTER_PARTICLE_POS:
+            return False
+    return True
+
+
+def _is_function_word(t) -> bool:
+    """名前の中身にならない語（終助詞以外の助詞、助動詞、接続詞、接尾辞）。終助詞は「かのん」の「か」のように
+    かなの名を辞書で分けたときに出てくるので、ここには入れない。"""
+    pos = t.part_of_speech()
+    if pos[0] == "助詞":
+        return pos[1] != "終助詞"
+    return pos[0] in ("助動詞", "接続詞", "接尾辞")
+
+
+def _is_verb_phrase(toks) -> bool:
+    """「します」「あります」「された」のような動詞の形か。かなの名は辞書で「こ（来る）＋はる」のように動詞に
+    分かれることがあるので、よく使う動詞（する・ある・いる…）か、動詞に「ます」「た」などが続くときだけ。"""
+    for i, t in enumerate(toks):
+        if t.part_of_speech()[0] != "動詞":
+            continue
+        if t.normalized_form() in _LIGHT_VERBS:
+            return True
+        nxt = toks[i + 1] if i + 1 < len(toks) else None
+        if nxt is not None and nxt.part_of_speech()[0] == "助動詞" and nxt.dictionary_form() in _VERB_ENDINGS:
+            return True
+    return False
+
+
+def _starts_not_name(t) -> bool:
+    """名前の頭には来ない語か。助動詞は「だ」「で」「な」「ら」「た」で始まるもの（です・でし・らしい）だけをみる
+    （「はるの」は辞書で「はる（助動詞）＋の」になる）。"""
+    if t.part_of_speech()[0] == "助動詞":
+        return t.surface()[:1] in "だでならた"
+    return _is_function_word(t)
 
 
 def _looks_like_name(word: str, tok) -> bool:
@@ -747,7 +819,7 @@ class Detector:
             return sorted(seen)
 
         for a, b in spans(RE_NAME_CONTEXT):
-            a, b = _trim_name(cs, a, b, tok)
+            a, b = _trim_name(cs, a, b, tok, breaks)
             if b - a >= 2 and name_ok(a, b):
                 out.append(_Found(a, b, KIND_PERSON, CANDIDATE, reason="前後の語から"))
         for a, b in spans(RE_NAME_HONOR):
@@ -755,7 +827,7 @@ class Detector:
                 if cs[a:b].startswith(cw) and b - a - len(cw) >= 2:
                     a += len(cw)
                     break
-            a, b = _trim_name(cs, a, b, tok)
+            a, b = _trim_name(cs, a, b, tok, breaks)
             if b - a >= 2 and name_ok(a, b):
                 out.append(_Found(a, b, KIND_PERSON, CANDIDATE, reason="敬称から"))
         # 人名（辞書）

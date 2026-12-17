@@ -662,3 +662,21 @@ def test_fast_name_followed_by_ate_hides_surname_and_keeps_common_words(tmp_path
     text = _out_text(res)
     assert "山田" not in text and "太郎" not in text
     assert "被告あての書面" in text and "本日より" in text
+
+
+def test_fast_kana_given_names_ending_in_no_are_hidden_whole(tmp_path):
+    """fastで「田中　ひなのは」「田中　かのん」を入れると、名の「の」「のん」まで隠れる（「ひな」だけにならない）。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["被告　田中　ひなのは、架空の人物です。", "原告　鈴木　かのん",
+                                                "この書面は架空の事件のテスト用です。"], t)
+    s.fast = True
+    s.analyze(job)
+    reals = {e.real.replace(" ", "").replace("\u3000", "") for e in t.entries}
+    assert "田中ひなの" in reals and "鈴木かのん" in reals
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "ひなの" not in text and "かのん" not in text and "田中" not in text and "鈴木" not in text
