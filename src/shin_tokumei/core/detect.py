@@ -598,6 +598,10 @@ def name_without_end_particle(real: str) -> tuple[str, str] | None:
     return real.strip()[:-1], m.group(1)
 
 
+def _is_hira(c: str) -> bool:
+    return "ぁ" <= c <= "ゖ"
+
+
 def _reads_as_particle(kana: str, after: str, tok) -> bool:
     """氏の後ろのかなの頭（は・の・と…）が、後ろの文まで含めて読むと助詞になるか。
 
@@ -758,6 +762,8 @@ class Detector:
                     w = cs[i:j]
                     if "【" in w or "】" in w or w in table_keys or w in self.rejected:
                         continue
+                    if (_is_hira(w[-1]) and w[:-1] in table_keys) or (_is_hira(w[0]) and w[1:] in table_keys):
+                        continue  # 「田中ゆきも」は置換表の「田中ゆき」＋助詞。「田中ゆきと」の1文字違いの別人にしない
                     if _within_symbol(cs, i, j, symbols):
                         continue
                     if any(unicodedata.category(c)[0] in "PZS" for c in w if c not in k):

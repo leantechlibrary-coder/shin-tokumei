@@ -241,3 +241,17 @@ def test_name_without_end_particle():
     assert name_without_end_particle("田中　ひなの") == ("田中　ひな", "ひなの")
     assert name_without_end_particle("田中さくら") is None
     assert name_without_end_particle("山田太郎") is None
+
+
+def test_table_name_plus_particle_is_not_a_one_char_variant_of_a_longer_row():
+    """置換表に「田中ゆきと」と「田中ゆき」があれば、「田中ゆきも」は「田中ゆき」＋助詞で、1文字違いの別人ではない。"""
+    t = ReplacementTable("事件", [])
+    t.add_person("田中ゆきと", parts=("田中", "ゆきと"))
+    t.add_variant("田中ゆき", "田中ゆきと")
+    hits = Detector(t).detect("田中ゆきも来た。")
+    assert [(key_of(h.text), h.status) for h in hits] == [("田中ゆき", TABLE)]
+    # 置換表に短い形がなければ、今まで通り1文字違いとして拾う
+    t2 = ReplacementTable("事件", [])
+    t2.add_person("田中ゆきと", parts=("田中", "ゆきと"))
+    hits = Detector(t2).detect("田中ゆきも来た。")
+    assert [(key_of(h.text), h.status) for h in hits] == [("田中ゆきも", FUZZY)]
