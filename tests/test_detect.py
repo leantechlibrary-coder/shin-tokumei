@@ -63,8 +63,11 @@ def test_one_char_word_needs_context(splitter):
 def test_numbers_do_not_match_inside_longer_numbers():
     t = ReplacementTable("事件", [])
     t.add_entry("1234567", "口座番号")
-    assert Detector(t).detect("番号91234567") == []
-    assert len(Detector(t).detect("番号 1234567 です")) == 1
+    assert Detector(t).detect("残高91234567") == []
+    # 「番号」の後ろなら別の番号として隠す（置換表の口座番号の記号にはしない）
+    assert [(h.text, h.kind, h.status) for h in Detector(t).detect("番号91234567")] == [("91234567", "番号", PATTERN)]
+    hits = Detector(t).detect("番号 1234567 です")
+    assert [(h.text, h.status) for h in hits] == [("1234567", TABLE)]
 
 
 def test_patterns():
@@ -258,3 +261,62 @@ def test_table_name_plus_particle_is_not_a_one_char_variant_of_a_longer_row():
     t2.add_person("田中ゆきと", parts=("田中", "ゆきと"))
     hits = Detector(t2).detect("田中ゆきも来た。")
     assert [(key_of(h.text), h.status) for h in hits] == [("田中ゆきも", FUZZY)]
+
+
+# --- FAX番号・決まった形でない番号 ---
+
+def _numbers(text, table=None):
+    hits = Detector(table or ReplacementTable("事件", [])).detect(text)
+    return [(h.text, h.kind, h.status) for h in hits if h.kind in ("番号", "FAX番号", "電話番号", "事件番号")]
+
+
+def test_fax_number_gets_its_own_kind():
+    assert _numbers("電話 03-1234-5678　FAX：03-1234-5679") == [
+        ("03-1234-5678", "電話番号", PATTERN), ("03-1234-5679", "FAX番号", PATTERN)]
+    assert _numbers("ファクス番号 045-123-4567") == [("045-123-4567", "FAX番号", PATTERN)]
+    assert _numbers("ＦＡＸ０３－１１１１－２２２２") == [("０３－１１１１－２２２２", "FAX番号", PATTERN)]
+
+
+def test_fax_number_already_in_table_keeps_its_row():
+    t = ReplacementTable("事件", [])
+    t.add_entry("03-1234-5679", "電話番号")
+    hits = Detector(t).detect("FAX 03-1234-5679")
+    assert [(h.kind, h.status, h.symbol) for h in hits] == [("電話番号", TABLE, "電話番号A")]
+
+
+def test_numbers_after_labels_are_hidden():
+    for text, num in [
+        ("証明書番号 AB-1234-5678", "AB-1234-5678"),
+        ("照会番号：1234567890", "1234567890"),
+        ("お客様番号は12345678です", "12345678"),
+        ("受付番号 第2024-001234号", "2024-001234"),
+        ("No. 123456789", "123456789"),
+        ("受付No.A-12345", "A-12345"),
+        ("マイナンバー 1234 5678 9012", "1234 5678 9012"),
+    ]:
+        assert _numbers(text) == [(num, "番号", PATTERN)], text
+
+
+def test_case_number_is_still_its_own_kind():
+    assert _numbers("令和6年（ワ）第1234号　損害賠償請求事件") == [("令和6年（ワ）第1234号", "事件番号", PATTERN)]
+
+
+def test_unlabeled_numbers_with_letters_or_hyphens_are_hidden():
+    assert _numbers("ABC-123456の部品") == [("ABC-123456", "番号", PATTERN)]
+    assert _numbers("T1234567890123") == [("T1234567890123", "番号", PATTERN)]
+    assert _numbers("1234-5678-9012で") == [("1234-5678-9012", "番号", PATTERN)]
+
+
+def test_long_digit_runs_are_only_candidates():
+    assert _numbers("証明書 0012345") == [("0012345", "番号", CANDIDATE)]
+    assert _numbers("請求 123456789") == [("123456789", "番号", CANDIDATE)]
+
+
+def test_amounts_dates_units_and_articles_are_kept():
+    for text in [
+        "金額は1,234,567円です", "請求額 1234567", "長さは123456cmです", "123456789円", "123456789 円",
+        "2024-01-15に", "令和6年1月15日に", "甲第12号証", "第3条", "第123456789号", "平成15年法律第57号",
+        "No.1 の書類", "電話番号 12345", "1990-2000の間", "ISO9001", "COVID-19", "3.14159265",
+        "約123456789人", "¥123456789", "https://example.jp/case/20240115123", "No. 1234 5678円",
+    ]:
+        assert _numbers(text) == [], text

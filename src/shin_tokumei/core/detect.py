@@ -3,8 +3,9 @@
 見つける順番（先に見つけたものが優先。重なったら後のものは捨てる）:
 1. 置換表の語（長い語から）。table
 2. 置換表の4文字以上の語と1文字だけ違う語（OCRの読み違いかもしれない）。fuzzy。自動では隠さない。
-3. 決まった形の番号（電話番号・メール・事件番号・車の登録番号・郵便番号）。pattern
-4. 表にない語の推定（人名・住所・会社・口座番号・生年月日）。candidate。○を押すと置換表に入る。
+3. 決まった形の番号（電話番号・FAX番号・メール・事件番号・車の登録番号・郵便番号）と、見出しの後ろの番号・
+   英字やハイフンの混ざった番号（番号）。pattern
+4. 表にない語の推定（人名・住所・会社・口座番号・生年月日・数字だけの長い番号）。candidate。○を押すと置換表に入る。
 
 比べるときは、文字ごとにNFKCで正規化し（名前によく出る異体字もそろえ、目に見えない字は除く）、空白・改行を詰めて比べる
 （「山田 太郎」も「山田太郎」として、「髙橋」も「高橋」として見つかる）。
@@ -250,6 +251,95 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
         r"[一-鿿]{1,4}\s?\d{2,3}\s?[ぁ-ん]\s?(?:\d{1,2}" + _D + r"\d{2}|[・.]{1,3}\d{1,3}|\d{4})(?!\d)")),
     ("郵便番号", re.compile(r"(?<=〒)\s*\d{3}" + _D + r"?\d{4}(?!\d)|(?<![\d-])\d{3}" + _D + r"\d{4}(?![\d-])")),
 ]
+
+
+# 電話番号の形の番号のうち、すぐ前が「FAX」「ファクス」などのものは FAX番号 にする
+_FAX_BEFORE = re.compile(r"(?:FAX|ファクス|ファックス|ファクシミリ)(?:番号)?[\s:：()\-/]*$", re.IGNORECASE)
+
+
+def is_fax(before: str) -> bool:
+    """番号のすぐ前の文字（空白をはさんでもよい）が「FAX」「ファクス」などか。"""
+    return bool(_FAX_BEFORE.search(before[-16:]))
+
+
+# --- 決まった形でない番号（証明書番号・照会番号・お客様番号など） ---
+# 見出しの語（「〇〇番号」「No.」「ID」など）の後ろの番号は、番号とみて隠す（PATTERN）。
+# 見出しのない番号は、英字やハイフンが混ざった6桁以上のもの（AB-1234-5678、T1234567890123）だけを番号とみる。
+# 数字だけの長い並び（9桁以上、0で始まる6桁以上）は番号かどうか決められないので推定（CANDIDATE）にする。
+# 単位の付いた数（円・cm・%・日・件など）、金額、日付、「第3条」「甲第1号証」の番号は隠さない。
+
+_NUM_VALUE = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+RE_LABELED_NUMBER = re.compile(
+    r"(?:(?<![A-Za-z])(?:No|NO|ID)\.?|№|番号|コード|マイナンバー)\s*(?:は|[:：])?\s*(?:第\s*)?"
+    r"(" + _NUM_VALUE + r"(?: \d{3,}(?:-\d+)*)*)(?![A-Za-z0-9])")  # 空白で区切った番号（1234 5678 9012）も
+# 見出しの「番号」の前がこの語なら、ほかの種類（電話番号・口座番号など）で調べるので、ここでは見ない
+_OTHER_NUMBER_LABELS = ("電話", "FAX", "Fax", "fax", "ファクス", "ファックス", "郵便", "口座", "事件", "携帯")
+RE_NUMBER_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9\-,/:@_])(?<!\d\.)(" + _NUM_VALUE + r")(?![A-Za-z0-9@_]|[-.,/:]\d)")
+# 数のすぐ後ろ・すぐ前に付く単位（付いていれば、番号ではなく量・金額・日付とみる）
+_MEASURE_AFTER = tuple("円%％万億千兆日月年歳才件個人名枚回台本冊通点倍頁行条項号次期階度℃㎡坪分秒") + (
+    "時間", "ヶ月", "か月", "カ月", "ページ", "ドル", "ユーロ", "箇所", "メートル", "キロ", "グラム", "リットル")
+_MEASURE_BEFORE = tuple("¥￥$＄€£第約")
+# 数字のあとに付いた英字の単位（123456cm）
+_ASCII_UNIT = re.compile(r"\d+(?:cm|mm|km|m|kg|mg|g|ml|mL|L|kWh|kW|W|V|A|MB|GB|KB|TB|px|pt|dB|Hz|kHz|MHz|GHz)")
+_DATE_TOKEN = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{4}")
+
+
+def _digits(s: str) -> int:
+    return sum(c.isdigit() for c in s)
+
+
+def _unit_after(norm: str, e: int, *, allow_go: bool = False) -> bool:
+    rest = norm[e:e + 6].lstrip()
+    if allow_go and rest.startswith("号"):
+        return False
+    return rest.startswith(_MEASURE_AFTER)
+
+
+def _unit_before(norm: str, s: int) -> bool:
+    return norm[max(0, s - 2):s].rstrip().endswith(_MEASURE_BEFORE)
+
+
+def other_numbers(norm: str) -> list[tuple[int, int, str, str]]:
+    """決まった形でない番号：(始め, 終わり, 状態, 理由)。位置は norm の中。状態は PATTERN か CANDIDATE。"""
+    out: list[tuple[int, int, str, str]] = []
+    taken = [False] * len(norm)
+
+    def put(a: int, b: int, status: str, reason: str):
+        if any(taken[a:b]):
+            return
+        for k in range(a, b):
+            taken[k] = True
+        out.append((a, b, status, reason))
+
+    for m in RE_LABELED_NUMBER.finditer(norm):
+        a, b = m.start(1), m.end(1)
+        v = m.group(1)
+        head = norm[max(0, m.start() - 6):m.start()]
+        if m.group(0).startswith("番号") and head.rstrip().endswith(_OTHER_NUMBER_LABELS):
+            continue
+        if _digits(v) < 4 or _DATE_TOKEN.fullmatch(v) or _unit_after(norm, b, allow_go=True):
+            continue
+        if _ASCII_UNIT.fullmatch(v):
+            continue
+        put(a, b, PATTERN, "「番号」「No.」などの後ろの番号")
+    for m in RE_NUMBER_TOKEN.finditer(norm):
+        a, b = m.start(1), m.end(1)
+        v = m.group(1)
+        d = _digits(v)
+        if d < 6 or _DATE_TOKEN.fullmatch(v) or _ASCII_UNIT.fullmatch(v):
+            continue
+        if _unit_after(norm, b) or _unit_before(norm, a):
+            continue
+        if v.isdigit():
+            if d >= 9 or (v.startswith("0") and d >= 6):
+                put(a, b, CANDIDATE, "数字だけの長い番号")
+            continue
+        groups = v.split("-")
+        if v.replace("-", "").isdigit() and len(groups) < 3 and max(len(g) for g in groups) < 5:
+            continue  # 「1990-2000」のような範囲かもしれない
+        put(a, b, PATTERN, "英字やハイフンの混ざった番号")
+    return out
 
 
 _NUMBER_FORM = re.compile(r"[〒+]?[0-9\-().・/ー_~〜]+")
@@ -790,7 +880,26 @@ class Detector:
                 if same:
                     claim(_Found(ci, cj, same[1], TABLE, same[0]))
                 else:
-                    claim(_Found(ci, cj, kind, PATTERN))
+                    if kind == "電話番号" and is_fax(nt.norm[:a]):
+                        kind_here = "FAX番号"
+                    else:
+                        kind_here = kind
+                    claim(_Found(ci, cj, kind_here, PATTERN))
+        # 決まった形でない番号（見出しの後ろ・英字やハイフンの混ざった番号）
+        for a, b, status, _reason in other_numbers(nt.norm):
+            if status != PATTERN:
+                continue
+            cr = nt.compact_range(a, b)
+            if not cr:
+                continue
+            ci, cj = cr[0], cr[-1] + 1
+            if cs[ci:cj] in self.rejected or not free(ci, cj) or _within_symbol(cs, ci, cj, symbols):
+                continue
+            same = table_digits.get(number_digits(cs[ci:cj]) or "")
+            if same:
+                claim(_Found(ci, cj, same[1], TABLE, same[0]))
+            else:
+                claim(_Found(ci, cj, "番号", PATTERN))
 
         # 4. 推定
         for f in (self._candidates(nt, symbols) if self.use_candidates else []):
@@ -905,6 +1014,10 @@ class Detector:
         # 口座番号
         for m in RE_ACCOUNT.finditer(nt.norm):
             add_norm(m.start(1), m.end(1), "口座番号", "「口座番号」「普通」「当座」の後ろの数字")
+        # 数字だけの長い番号（番号かどうか決められないもの）
+        for a, b, status, reason in other_numbers(nt.norm):
+            if status == CANDIDATE:
+                add_norm(a, b, "番号", reason)
         # 生年月日
         for rx in (RE_BIRTH_AFTER, RE_BIRTH_HEAD):
             for m in rx.finditer(nt.norm):
@@ -991,6 +1104,15 @@ def find_leftovers_in_text(text: str, keys: list[tuple[str, str]], rejected: set
                 continue
             s, e = nt.span_from_norm(m.start(), m.end())
             out.append((w, s, e))
+    for a, b, status, _reason in other_numbers(nt.norm):
+        cr = nt.compact_range(a, b)
+        if status != PATTERN or not cr:
+            continue
+        w = cs[cr[0]:cr[-1] + 1]
+        if w in rejected or _within_symbol(cs, cr[0], cr[-1] + 1, symbols):
+            continue
+        s, e = nt.span_from_norm(a, b)
+        out.append((w, s, e))
     return out
 
 
