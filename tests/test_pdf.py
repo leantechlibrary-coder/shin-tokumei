@@ -721,3 +721,39 @@ def test_fast_name_with_trailing_to_also_hides_the_name_without_it(tmp_path):
     res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
     text = _out_text(res)
     assert "田中" not in text and "かのん" not in text
+
+
+def test_fast_name_with_trailing_to_then_other_particle_stays_one_person(tmp_path):
+    """fastで「田中ゆきと」と入れたあと、「田中ゆきも来た」を1文字違いの別人にしない（同じ記号で、「も」は外に残す）。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["原告田中ゆきとは、架空の人物です。", "田中ゆきも来た。",
+                                                "原告鈴木かのんとは、架空です。", "鈴木かのんの代理人も来た。"], t)
+    s.fast = True
+    s.analyze(job)
+    syms = {e.symbol for e in t.entries if e.kind == "氏名"}
+    assert syms == {t.find("田中ゆきと").symbol, t.find("鈴木かのんと").symbol}
+    assert t.find("田中ゆきも") is None and t.find("鈴木かのんの") is None
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "田中" not in text and "ゆき" not in text and "鈴木" not in text and "かのん" not in text
+    assert "も来た" in text and "の代理人" in text
+
+
+def test_fast_other_name_one_kana_longer_than_a_row_is_hidden_whole(tmp_path):
+    """置換表に「田中ゆき」があっても、別の人の「田中ゆきね」は「ね」を見えたままにしない（助詞でない字のとき）。"""
+    pytest.importorskip("sudachidict_core")
+    from shin_tokumei.core.namesplit import default_splitter
+
+    sp = default_splitter()
+    t = ReplacementTable("事件", [])
+    s, job = _review_job(tmp_path, sp, "a.pdf", ["原告田中ゆきとは、架空の人物です。", "田中ゆきねにも聞いた。"], t)
+    s.fast = True
+    s.analyze(job)
+    res = export(job, t, tmp_path / "out", FakeOcr(), s.rejected)
+    text = _out_text(res)
+    assert "田中" not in text and "ゆき" not in text
+    assert "】にも聞いた" in text and "】ねにも" not in text
