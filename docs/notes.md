@@ -542,3 +542,14 @@ Opuさんの返事：バックアップを分けてほしい。どの種類の�
 - CLAUDE.md：@AGENTS.md を読み込み、記録ルール（notes.md の運用）だけを残した。
 - .claude/settings.json：.env・証明書・secrets を読まない、main への push と強制 push をしない（deny）、rm と git commit は
   確かめる（ask）、python -m pytest と pytest は確かめずに動かす（allow）。
+
+## 2026-12-18 チェックの仕組みと権限の見直し
+
+- Opuさんが指示と設定の見直しで「全部入りで進めて」と決めた。kuronuri と同じ形にそろえる。
+- `scripts/check.sh` を足し、「終わった」の判断をこれに任せる。CI（test.yml）も pytest を直接呼ぶ代わりにこれを回す（中身は同じ `python -m pytest -q -rs`）。
+- check.sh が通ったら、PRは下書きで開いてよい。マージはOpuさん。AGENTS.md の「PRを開くときに聞く」はやめた。
+- .claude/settings.json: git add・git commit・下書きPRの作成は確かめずに動かす（戻せるため）。main が入る push は全部止める（作業ブランチの --force-with-lease は使える）。gh pr merge・gh api のマージ・git reset --hard・git clean・git checkout -- ・git restore .・git stash drop/clear・git branch -D を禁止に足した。設定の禁止は文字の形で見るので抜け道は残る（main にいるときの素の git push など）。
+- 理由: プロジェクトのスレッド（クラウド）は .claude/settings.json の禁止を引き継がないので、本当に効く守りは GitHub のブランチ保護（mainへはPRとCIの test が通ったときだけ）。設定ファイルは手元の Claude Code 向け。
+- AGENTS.md に pr-review-toolkit でレビューする決まりを足した（kuronuri と同じ）。
+
+- 2026-12-18（PRレビュー後）: PR review toolkit の指摘で、`git -C <dir> push origin main` のような git の全体オプション付きの書き方と、`git push --all` / `--mirror` が deny をすり抜けると分かった。`git -* push*main*` などの形（`git commit -m` の文面に当たらないよう、全体オプションの `-` で始まる形に限る）と `--all` / `--mirror` を deny に足した。本当の守りは GitHub の main の保護（ruleset）。

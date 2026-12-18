@@ -6,17 +6,42 @@
       "Read(./**/*.pem)",
       "Read(./**/*.pfx)",
       "Read(./secrets/**)",
-      "Bash(git push origin main)",
-      "Bash(git push origin main:*)",
-      "Bash(git push --force*)"
+      "Bash(git push*main*)",
+      "Bash(git reset --hard*)",
+      "Bash(git clean*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore .*)",
+      "Bash(git stash drop*)",
+      "Bash(git stash clear*)",
+      "Bash(git branch -D*)",
+      "Bash(gh pr merge*)",
+      "Bash(gh * pr merge*)",
+      "Bash(gh api *merge*)",
+      "Bash(git -* push*main*)",
+      "Bash(git push*--all*)",
+      "Bash(git -* push*--all*)",
+      "Bash(git push*--mirror*)",
+      "Bash(git -* push*--mirror*)",
+      "Bash(git -* reset --hard*)",
+      "Bash(git -* clean*)",
+      "Bash(git -* checkout -- *)",
+      "Bash(git -* restore .*)",
+      "Bash(git -* stash drop*)",
+      "Bash(git -* stash clear*)",
+      "Bash(git -* branch -D*)"
     ],
     "ask": [
-      "Bash(rm:*)",
-      "Bash(git commit:*)"
+      "Bash(rm -r*)",
+      "Bash(rm -fr*)"
     ],
     "allow": [
       "Bash(python -m pytest:*)",
-      "Bash(pytest:*)"
+      "Bash(python3 -m pytest:*)",
+      "Bash(pytest:*)",
+      "Bash(bash scripts/check.sh)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(gh pr create --draft*)"
     ]
   }
 }
