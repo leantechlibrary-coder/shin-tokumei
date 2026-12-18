@@ -551,3 +551,5 @@ Opuさんの返事：バックアップを分けてほしい。どの種類の�
 - .claude/settings.json: git add・git commit・下書きPRの作成は確かめずに動かす（戻せるため）。main が入る push は全部止める（作業ブランチの --force-with-lease は使える）。gh pr merge・gh api のマージ・git reset --hard・git clean・git checkout -- ・git restore .・git stash drop/clear・git branch -D を禁止に足した。設定の禁止は文字の形で見るので抜け道は残る（main にいるときの素の git push など）。
 - 理由: プロジェクトのスレッド（クラウド）は .claude/settings.json の禁止を引き継がないので、本当に効く守りは GitHub のブランチ保護（mainへはPRとCIの test が通ったときだけ）。設定ファイルは手元の Claude Code 向け。
 - AGENTS.md に pr-review-toolkit でレビューする決まりを足した（kuronuri と同じ）。
+
+- 2026-12-18（PRレビュー後）: PR review toolkit の指摘で、`git -C <dir> push origin main` のような git の全体オプション付きの書き方と、`git push --all` / `--mirror` が deny をすり抜けると分かった。`git * push*main*` などの形と `--all` / `--mirror` を deny に足した。本当の守りは GitHub の main の保護（ruleset）。
