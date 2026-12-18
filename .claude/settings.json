@@ -6,14 +6,16 @@
       "Read(./**/*.pem)",
       "Read(./**/*.pfx)",
       "Read(./secrets/**)",
-      "Bash(git push origin main)",
-      "Bash(git push origin main:*)",
-      "Bash(git push origin HEAD:main*)",
-      "Bash(git push --force origin main*)",
-      "Bash(git push -f origin main*)",
+      "Bash(git push*main*)",
       "Bash(git reset --hard*)",
       "Bash(git clean*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore .*)",
+      "Bash(git stash drop*)",
+      "Bash(git stash clear*)",
+      "Bash(git branch -D*)",
       "Bash(gh pr merge*)",
+      "Bash(gh * pr merge*)",
       "Bash(gh api *merge*)"
     ],
     "ask": [
@@ -24,7 +26,10 @@
       "Bash(python -m pytest:*)",
       "Bash(python3 -m pytest:*)",
       "Bash(pytest:*)",
-      "Bash(bash scripts/check.sh)"
+      "Bash(bash scripts/check.sh)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(gh pr create --draft*)"
     ]
   }
 }
