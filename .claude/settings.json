@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/*.pem)",
+      "Read(./**/*.pfx)",
+      "Read(./secrets/**)",
+      "Bash(git push origin main)",
+      "Bash(git push origin main:*)",
+      "Bash(git push --force*)"
+    ],
+    "ask": [
+      "Bash(rm:*)",
+      "Bash(git commit:*)"
+    ],
+    "allow": [
+      "Bash(python -m pytest:*)",
+      "Bash(pytest:*)"
+    ]
+  }
+}
