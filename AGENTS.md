@@ -11,13 +11,16 @@
 - 言語・主なライブラリ: Python 3.12 / PyQt6、lxml、SudachiPy（SudachiDict-core）、openpyxl、OCRはONNX（models/onnx/）。
 - 画面に依存しない処理は src/shin_tokumei/core、画面は src/shin_tokumei/ui、テストは tests/。
 - 準備: `pip install --require-hashes -r requirements.txt -r requirements-dev.txt` と `pip install -e . --no-deps`。
-- テスト: `python -m pytest`（CIは `python -m pytest -q -rs`）。
+- チェック: `bash scripts/check.sh`（テストをまとめて回す。CIも同じものを回す）。
+- テスト: `python -m pytest`。
 - ビルド: `python -m PyInstaller --noconfirm --clean packaging/shin-tokumei.spec`（Windows。.github/workflows/build.yml が行う）。
 
 ## テストと品質
 - 機能を足す・直すときは、先にテストを書いてから実装する。
 - 不具合を直したら、その不具合を再現するテストを足す。
-- PRを開く前に、全テストが通ることを確かめる。
+- 「終わった」と言ってよいのは `bash scripts/check.sh` が通ったときだけ。報告にはその結果を書く。
+- check.sh が3回続けて失敗したら、そこで止めて、何が失敗しているかを報告する（同じ直し方を繰り返さない）。
+- 画面の見た目や Windows の実機での動きは自動では確かめきれない。確かめていないものは報告に「未確認」と書く。
 - Linuxでは暗号化を tests/conftest.py の FakeProtector で代用する。DPAPIのテストはWindows（GitHub Actions）で動く。
 - OCRは tests/fixtures/tiny_ocr の小さなモデルでつながりを確かめる。本物のモデルのテスト（tests/test_real_ocr.py）は models/onnx/ があるときだけ動く（Actionsでは取ってきて動かす）。
 - 部品を変えたら requirements*.in を直し、pip-compile --generate-hashes で .txt を作り直す。
@@ -32,16 +35,18 @@
 - .env や認証情報のファイルを読まない・書かない。
 - Opuさんの了解なしに依存ライブラリを足さない。
 - mainに直接pushしない。必ずブランチを切ってPRにする。
+- PRをマージしない。マージはOpuさんがする（最後の判断はOpuさんがするため）。
 - 以前のリポジトリ（tokumei-desktop など）の設計・画面は使わない。参考にしてよいのはOCR（ONNXで自前に組んだもの）だけ。
 
 ## 作業を止めてOpuさんに聞く条件
 - 本物のデータらしきものがリポジトリ内に見つかったとき。
 - 依存ライブラリを足す必要が出たとき。
 - 仕様が読み取れず、どちらを選んでも挙動が大きく変わるとき。
-- PRを開くとき（開いてよいかOpuさん本人に確認する）。
 
-## PRの書き方
+## PRの開き方と書き方
+- check.sh が通ったら、PRは下書き（draft）で開いてよい。下書きは閉じればなかったことにでき、mainは変わらない。
 - 何を変えたか、なぜか、テストの結果、残っている課題を日本語で短く書く。
+- PRは pr-review-toolkit（/pr-review-toolkit:review-pr）でレビューし、はっきりした問題は直してから、判断が要るものはOpuさんに聞く。
 
 ## このアプリの決まり
 - アプリ全体がネットに出ない。更新確認・利用統計・エラー報告も入れない。

@@ -9,6 +9,7 @@ permissions:
   contents: read
 
 jobs:
+  # ジョブ名 test をmainのブランチ保護の「必須のチェック」に入れる。条件付きにしないこと（飛ばされると保護が効かない）
   test:
     # 置換表の暗号化（DPAPI）とファイルのロックはWindowsでしか確かめられないので、Windowsで動かす
     runs-on: windows-latest
@@ -29,6 +30,7 @@ jobs:
           key: ocr-models-${{ hashFiles('src/shin_tokumei/core/ocr_engine.py') }}
       - name: OCRのモデルを取ってくる（キャッシュにないときだけ）
         run: python scripts/fetch_models.py
-      - name: テスト
-        run: python -m pytest -q -rs
+      - name: チェック（scripts/check.sh）
+        shell: bash
+        run: bash scripts/check.sh
     # ビルドしたEXE・MSIXはここに置かない（下書きのReleaseにだけ置く）
